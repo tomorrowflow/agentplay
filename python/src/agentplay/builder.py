@@ -71,6 +71,12 @@ _VERIFY_RE = re.compile(
     r"|swiftlint|swift (?:test|build)\b"
     r"|xcodebuild\b.*\s(?:test|build|build-for-testing|test-without-building|analyze)\b)"
 )
+# A run that only lists, prints help or version, collects test names, or rewrites
+# files proves nothing, so it never counts as verification.
+_NOT_PROOF_RE = re.compile(
+    r"\s(?:--help|-h|--version|-V|--collect-only|--co|--list|--list-tests)(?:\s|$)"
+    r"|^ruff format\b(?!.*\s--(?:check|diff)\b)"
+)
 _SEARCH_VERBS = {"grep", "rg", "find", "ls", "tree", "fd", "ag"}
 _READ_VERBS = {"cat", "sed", "head", "tail", "less", "wc", "jq", "nl", "bat"}
 _MULTI_VERBS = {
@@ -641,14 +647,18 @@ def _url_host(url: str) -> str:
     return host[:80]
 
 
-def _is_verify(cmd: str) -> bool:
-    """True when some command in the line *runs* a test/lint/build tool.
+def _verify_segment(cmd: str) -> str | None:
+    """The first ``&&``/``;``/``|`` segment that *runs* a test/lint/build tool, else None.
 
     Matches the command word (after launchers such as ``uv run`` / ``python -m`` /
-    ``npx`` and env assignments) of each ``&&``/``;``/``|`` segment — never an
-    argument, so ``echo pytest`` or ``git commit -m "pytest"`` stay ``exec``.
+    ``npx`` and env assignments) of each segment — never an argument, so
+    ``echo pytest`` or ``git commit -m "pytest"`` stay ``exec``. Help, version,
+    collect-only and formatter-rewrite runs are not proof (``_NOT_PROOF_RE``).
     """
-    return any(_runs_verify(seg.split()) for seg in _SEGMENT_RE.split(_QUOTED_RE.sub(" ", cmd)))
+    return next(
+        (seg for seg in _SEGMENT_RE.split(_QUOTED_RE.sub(" ", cmd)) if _runs_verify(seg.split())),
+        None,
+    )
 
 
 def _runs_verify(words: list[str]) -> bool:
@@ -677,7 +687,8 @@ def _runs_verify(words: list[str]) -> bool:
             _BARE_WORD_RE.fullmatch(words[i]) and _runs_verify(words[i:])
             for i in range(2, len(words))
         )
-    return bool(_VERIFY_RE.match(" ".join([os.path.basename(words[0]), *words[1:]])))
+    line = " ".join([os.path.basename(words[0]), *words[1:]])
+    return bool(_VERIFY_RE.match(line)) and not _NOT_PROOF_RE.search(line)
 
 
 def _shell_paths(cmd: str, cwd: str | None) -> list[str]:
@@ -730,8 +741,10 @@ def classify(
         cmd = str(cmd)
         verb = _shell_verb(cmd)
         paths = _shell_paths(cmd, inp.get("workdir") or cwd)
-        if _is_verify(cmd):
-            return "verify", paths, "hit", verb
+        proof = _verify_segment(cmd)
+        if proof is not None:
+            # Named for the command that proves, not for `git add` or `ls` ahead of it.
+            return "verify", paths, "hit", _shell_verb(proof)
         head = verb.split()[0]
         if head in _READ_VERBS:
             return "read", paths, "read", verb

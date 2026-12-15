@@ -600,6 +600,17 @@ def test_classify_tool_error(text, cls, code):
         ("docker exec -it web npm test", "verify"),
         ("docker compose run --rm webapp alembic upgrade head", "exec"),
         ("docker run --rm -v pytest:/x img true", "exec"),
+        ("pytest --collect-only -q", "exec"),
+        ("python -m pytest tests/ --co -q", "exec"),
+        ("pytest --help", "exec"),
+        ("ruff --version", "exec"),
+        ("mypy --version", "exec"),
+        (".venv/bin/python -m ruff format .", "exec"),
+        (".venv/bin/python -m ruff format --check .", "verify"),
+        ("gh run list --limit 5", "exec"),
+        ("gh pr checks 3", "exec"),
+        ("cat pytest.log", "read"),
+        ("ls tests/ && git status --porcelain", "search"),
     ],
 )
 def test_verify_only_matches_the_command_word(cmd, kind):
@@ -609,6 +620,20 @@ def test_verify_only_matches_the_command_word(cmd, kind):
 def test_git_diff_check_is_a_verify_with_the_git_diff_verb():
     kind, _, _, verb = sm.classify("Bash", {"command": "git diff --check origin/main...HEAD"}, None)
     assert (kind, verb) == ("verify", "git diff")
+
+
+@pytest.mark.parametrize(
+    ("cmd", "verb"),
+    [
+        ("ls scratch.py 2>&1 | head -1; .venv/bin/python -m pytest -q", "python"),
+        ("git add -A && git commit -q -m x && git diff --check abc..HEAD", "git diff"),
+        ("git status --porcelain; git diff --check abc..HEAD && echo clean", "git diff"),
+        ("python3 build.py && docker run --rm img ruff check .", "docker run"),
+    ],
+)
+def test_a_verify_event_is_named_for_the_command_that_proves_not_the_first_segment(cmd, verb):
+    kind, _, _, got = sm.classify("Bash", {"command": cmd}, None)
+    assert (kind, got) == ("verify", verb)
 
 
 def test_repo_dot_claude_stays_repo_relative(tmp_path, fake_home):
