@@ -71,6 +71,13 @@ _VERIFY_RE = re.compile(
     r"|swiftlint|swift (?:test|build)\b"
     r"|xcodebuild\b.*\s(?:test|build|build-for-testing|test-without-building|analyze)\b)"
 )
+# A run that only lists, prints help or version, collects test names, or rewrites
+# files proves nothing, so it never counts as verification.
+_NOT_PROOF_RE = re.compile(
+    r"\s(?:--help|-h|--version|-V|--collect-only|--co|--list|--list-tests|--listTests)(?:\s|$)"
+    r"|^vitest list\b|^go test\b.*\s-list\b|^tsc\b(?!.*\s(?:-b|--build)(?:\s|$)).*\s-v(?:\s|$)"
+    r"|^ruff format\b(?!.*\s--(?:check|diff)\b)"
+)
 _SEARCH_VERBS = {"grep", "rg", "find", "ls", "tree", "fd", "ag"}
 _READ_VERBS = {"cat", "sed", "head", "tail", "less", "wc", "jq", "nl", "bat"}
 _MULTI_VERBS = {
@@ -628,6 +635,8 @@ _LAUNCHERS_2 = {
 _PYTHON_RE = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _CONTAINER_RUN_RE = re.compile(r"(?:docker(?: compose)?|docker-compose|podman)\b.*?\s(?:run|exec)\s")
 _BARE_WORD_RE = re.compile(r"[\w./-]+")
+# Images whose entrypoint is the tool: `docker run ... ghcr.io/astral-sh/ruff:0.17.0 check .`.
+_IMAGE_TOOLS = ("pytest", "ruff", "mypy", "tsc", "vitest", "jest", "swiftlint")
 
 
 def _url_host(url: str) -> str:
@@ -641,14 +650,31 @@ def _url_host(url: str) -> str:
     return host[:80]
 
 
-def _is_verify(cmd: str) -> bool:
-    """True when some command in the line *runs* a test/lint/build tool.
+def _verify_segment(cmd: str) -> str | None:
+    """The first ``&&``/``;``/``|`` segment that *runs* a test/lint/build tool, else None.
 
     Matches the command word (after launchers such as ``uv run`` / ``python -m`` /
-    ``npx`` and env assignments) of each ``&&``/``;``/``|`` segment — never an
-    argument, so ``echo pytest`` or ``git commit -m "pytest"`` stay ``exec``.
+    ``npx`` and env assignments) of each segment — never an argument, so
+    ``echo pytest`` or ``git commit -m "pytest"`` stay ``exec``. Help, version,
+    collect-only and formatter-rewrite runs are not proof (``_NOT_PROOF_RE``).
     """
-    return any(_runs_verify(seg.split()) for seg in _SEGMENT_RE.split(_QUOTED_RE.sub(" ", cmd)))
+    return next(
+        (seg for seg in _SEGMENT_RE.split(_QUOTED_RE.sub(" ", cmd)) if _runs_verify(seg.split())),
+        None,
+    )
+
+
+def _image_tool(words: list[str]) -> str | None:
+    """The verify tool a container's image name ends in (last path segment, tag dropped), if it runs as proof."""
+    if not _CONTAINER_RUN_RE.match(" ".join([os.path.basename(words[0]), *words[1:]])):
+        return None
+    for i in range(2, len(words) - 1):
+        if ("/" not in words[i] and ":" not in words[i]) or "=" in words[i] or ":/" in words[i]:
+            continue  # a bare word is a command; NAME=value and src:/dst are option values
+        tool = words[i].rsplit("/", 1)[-1].split(":", 1)[0].split("@", 1)[0]
+        if tool in _IMAGE_TOOLS and _runs_verify([tool, *words[i + 1 :]]):
+            return tool
+    return None
 
 
 def _runs_verify(words: list[str]) -> bool:
@@ -673,11 +699,20 @@ def _runs_verify(words: list[str]) -> bool:
     if _CONTAINER_RUN_RE.match(" ".join([os.path.basename(words[0]), *words[1:]])):
         # The container's command follows options, image or service, whose arity
         # varies, so try each later bare word as the command word.
-        return any(
+        return _image_tool(words) is not None or any(
             _BARE_WORD_RE.fullmatch(words[i]) and _runs_verify(words[i:])
             for i in range(2, len(words))
         )
-    return bool(_VERIFY_RE.match(" ".join([os.path.basename(words[0]), *words[1:]])))
+    line = " ".join([os.path.basename(words[0]), *words[1:]])
+    return bool(_VERIFY_RE.match(line)) and not _NOT_PROOF_RE.search(line)
+
+
+def _verify_verb(segment: str) -> str:
+    """The verb of a proving segment; a container whose image is the tool is named for the tool."""
+    words = segment.split()
+    while words and _ENV_ASSIGN_RE.fullmatch(words[0]):
+        words = words[1:]
+    return (_image_tool(words) if words else None) or _shell_verb(segment)
 
 
 def _shell_paths(cmd: str, cwd: str | None) -> list[str]:
@@ -730,8 +765,10 @@ def classify(
         cmd = str(cmd)
         verb = _shell_verb(cmd)
         paths = _shell_paths(cmd, inp.get("workdir") or cwd)
-        if _is_verify(cmd):
-            return "verify", paths, "hit", verb
+        proof = _verify_segment(cmd)
+        if proof is not None:
+            # Named for the command that proves, not for `git add` or `ls` ahead of it.
+            return "verify", paths, "hit", _verify_verb(proof)
         head = verb.split()[0]
         if head in _READ_VERBS:
             return "read", paths, "read", verb
@@ -761,6 +798,9 @@ _TOOL_ERROR_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Permission denied",
             "permission to use",
             "not allowed",
+            "requires approval",
+            "changes directory before running",
+            "can't be checked before it runs",
         ),
     ),
     ("blocked", ("<tool_use_error>Blocked", "blocked by", "Blocked:")),

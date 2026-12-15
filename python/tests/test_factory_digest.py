@@ -57,10 +57,13 @@ def _write_session(claude_home: Path, project: str, stem: str, steps: list[Step]
         elif what.startswith("skill "):
             name, inp = "Skill", {"skill": what.split()[1]}
         else:
-            name, inp = "Bash", {"command": "rm -rf build" if what == "deny" else what.removeprefix("deny ")}
+            name, inp = "Bash", {"command": "rm -rf build" if what == "deny" else what.removeprefix("deny ").removeprefix("refuse ")}
         denied = what == "deny" or what.startswith("deny ")
-        failed = denied or what.endswith("--fail")
+        refused = what.startswith("refuse ")
+        failed = denied or refused or what.endswith("--fail")
         out = "Permission denied: the user doesn't want to proceed" if denied else "ok"
+        if refused:
+            out = "This Bash command contains multiple operations. The following part requires approval: pytest -q"
         lines.append(rec(when, type="assistant", message={
             "id": f"m{i}", "model": "claude-sonnet-5-5", "role": "assistant",
             "usage": {"input_tokens": tokens, "output_tokens": 5},
@@ -184,6 +187,22 @@ def test_one_transcript_resumed_for_rework_splits_into_its_attempts(env):
     assert total["verify"]["afterLastEdit"] is False
 
 
+def test_digest_counts_proof_runs_and_failures_after_the_last_edit_not_bookkeeping(env):
+    st = env["build"]({_stem(1): (_wb(CARD_A), [
+        (_at(10, 1), "edit", 1000),
+        (_at(10, 2), "git add -A && git status --porcelain", 2000),
+        (_at(10, 3), "ls tests/", 3000),
+        (_at(10, 4), "pytest -q", 4000),
+        (_at(10, 5), "pytest --collect-only", 5000),
+    ])})
+    doc = _digest(st, [_card(CARD_A, "Card A", [
+        _attempt("only", "succeeded", _at(10, 0), _at(10, 10)),
+    ], published=_at(11, 0))])
+    verify = _by_id(doc)[CARD_A]["totals"]["verify"]
+    assert verify["verbsAfterLastEdit"] == ["pytest"]
+    assert (verify["runsAfterLastEdit"], verify["failedAfterLastEdit"]) == (1, 0)
+
+
 def test_an_event_in_the_overlap_goes_to_the_later_attempt_and_slack_covers_whole_seconds(env):
     st = env["build"]({_stem(1): (_wb(CARD_A), [
         (_at(10, 1), "edit", 1000),
@@ -230,11 +249,15 @@ def test_verify_after_last_edit_and_a_failing_last_verify(env):
         for n, cid in cards.items()
     ])
     got = {c["title"]: (c["totals"]["verify"], c["flags"]) for c in doc["cards"]}
-    assert got["V1"] == ({"afterLastEdit": True, "verbsAfterLastEdit": ["git diff"], "lastVerifyFailed": False}, [])
-    assert got["V2"] == ({"afterLastEdit": False, "verbsAfterLastEdit": [], "lastVerifyFailed": False},
+    assert got["V1"] == ({"afterLastEdit": True, "verbsAfterLastEdit": ["git diff"], "runsAfterLastEdit": 1,
+                          "failedAfterLastEdit": 0, "lastVerifyFailed": False}, [])
+    assert got["V2"] == ({"afterLastEdit": False, "verbsAfterLastEdit": [], "runsAfterLastEdit": 0,
+                          "failedAfterLastEdit": 0, "lastVerifyFailed": False},
                          ["no-verify-after-edit"])
-    assert got["V3"] == ({"afterLastEdit": None, "verbsAfterLastEdit": [], "lastVerifyFailed": False}, [])
-    assert got["V4"] == ({"afterLastEdit": True, "verbsAfterLastEdit": ["pytest"], "lastVerifyFailed": True},
+    assert got["V3"] == ({"afterLastEdit": None, "verbsAfterLastEdit": [], "runsAfterLastEdit": 0,
+                          "failedAfterLastEdit": 0, "lastVerifyFailed": False}, [])
+    assert got["V4"] == ({"afterLastEdit": True, "verbsAfterLastEdit": ["pytest"], "runsAfterLastEdit": 1,
+                          "failedAfterLastEdit": 1, "lastVerifyFailed": True},
                          ["verify-failed-last"])
 
 
@@ -342,9 +365,20 @@ def test_a_refused_check_is_not_a_check_that_ran(env):
     ])})
     doc = _digest(st, [_card(CARD_A, "A", [_attempt("a", "failed", _at(10, 0), _at(10, 30))], published=_at(11, 0))])
     card = _by_id(doc)[CARD_A]
-    assert card["totals"]["verify"] == {"afterLastEdit": False, "verbsAfterLastEdit": [], "lastVerifyFailed": False}
+    assert card["totals"]["verify"] == {
+        "afterLastEdit": False, "verbsAfterLastEdit": [], "runsAfterLastEdit": 0, "failedAfterLastEdit": 0,
+        "lastVerifyFailed": False}
     assert card["totals"]["stops"]["permissionDenied"] == 1
     assert card["flags"] == ["no-verify-after-edit", "stopped-on-permission"]
+
+
+def test_a_check_claude_code_refused_without_running_it_is_not_a_failed_proof_run(env):
+    st = env["build"]({_stem(1): (_wb(CARD_A), [
+        (_at(10, 1), "edit", 1), (_at(10, 2), "pytest -q", 1), (_at(10, 3), "refuse cd x && pytest -q", 1),
+    ])})
+    doc = _digest(st, [_card(CARD_A, "A", [_attempt("a", "failed", _at(10, 0), _at(10, 30))], published=_at(11, 0))])
+    verify = _by_id(doc)[CARD_A]["totals"]["verify"]
+    assert (verify["runsAfterLastEdit"], verify["failedAfterLastEdit"], verify["lastVerifyFailed"]) == (1, 0, False)
 
 
 # ---------------------------------------------------------------- fidelity
@@ -454,9 +488,12 @@ _METRICS = {
                                   "bySource": {"type": "object", "additionalProperties": {"type": "integer"}},
                                   "byClass": {"type": "object", "additionalProperties": {"type": "integer"}}}},
         "verify": {"type": "object", "additionalProperties": False,
-                   "required": ["afterLastEdit", "verbsAfterLastEdit", "lastVerifyFailed"],
+                   "required": ["afterLastEdit", "verbsAfterLastEdit", "runsAfterLastEdit",
+                                "failedAfterLastEdit", "lastVerifyFailed"],
                    "properties": {"afterLastEdit": {"type": ["boolean", "null"]},
                                   "verbsAfterLastEdit": {"type": "array", "items": {"type": "string"}},
+                                  "runsAfterLastEdit": {"type": "integer"},
+                                  "failedAfterLastEdit": {"type": "integer"},
                                   "lastVerifyFailed": {"type": ["boolean", "null"]}}},
         "stops": {"type": "object", "additionalProperties": False, "required": ["permissionDenied", "blocked"],
                   "properties": {"permissionDenied": {"type": "integer"}, "blocked": {"type": "integer"}}},

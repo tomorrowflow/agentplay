@@ -317,6 +317,8 @@ class Errors(TypedDict):
 class Verify(TypedDict):
     afterLastEdit: bool | None
     verbsAfterLastEdit: list[str]
+    runsAfterLastEdit: int
+    failedAfterLastEdit: int
     lastVerifyFailed: bool | None
 
 
@@ -457,6 +459,8 @@ def metrics(events: list[dict[str, Any]]) -> Metrics:
         "verify": {
             "afterLastEdit": bool(after) if edits else None,
             "verbsAfterLastEdit": list(dict.fromkeys(str(e.get("verb") or e.get("tool") or "") for e in after)),
+            "runsAfterLastEdit": len(after),
+            "failedAfterLastEdit": sum(1 for e in after if e.get("err")),
             "lastVerifyFailed": bool(verifies[-1].get("err")) if verifies else None,
         },
         "stops": {
