@@ -75,7 +75,7 @@ _VERIFY_RE = re.compile(
 # files proves nothing, so it never counts as verification.
 _NOT_PROOF_RE = re.compile(
     r"\s(?:--help|-h|--version|-V|--collect-only|--co|--list|--list-tests|--listTests)(?:\s|$)"
-    r"|^vitest list\b|^go test\b.*\s-list\b|^tsc\b.*\s-v(?:\s|$)"
+    r"|^vitest list\b|^go test\b.*\s-list\b|^tsc\b(?!.*\s(?:-b|--build)(?:\s|$)).*\s-v(?:\s|$)"
     r"|^ruff format\b(?!.*\s--(?:check|diff)\b)"
 )
 _SEARCH_VERBS = {"grep", "rg", "find", "ls", "tree", "fd", "ag"}
@@ -669,8 +669,8 @@ def _image_tool(words: list[str]) -> str | None:
     if not _CONTAINER_RUN_RE.match(" ".join([os.path.basename(words[0]), *words[1:]])):
         return None
     for i in range(2, len(words) - 1):
-        if "/" not in words[i] and ":" not in words[i]:
-            continue  # a bare word is a command, not an image reference
+        if ("/" not in words[i] and ":" not in words[i]) or "=" in words[i] or ":/" in words[i]:
+            continue  # a bare word is a command; NAME=value and src:/dst are option values
         tool = words[i].rsplit("/", 1)[-1].split(":", 1)[0].split("@", 1)[0]
         if tool in _IMAGE_TOOLS and _runs_verify([tool, *words[i + 1 :]]):
             return tool
