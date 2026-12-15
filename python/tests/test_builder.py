@@ -650,6 +650,11 @@ def test_verify_only_matches_the_command_word(cmd, kind):
         ("npx eslint . --max-warnings 0", "verify"),
         ("eslint --fix src", "verify"),  # like `ruff check --fix`: still lints, exits non-zero
         ("eslint --version", "exec"),
+        ("eslint -v", "exec"),
+        ("eslint --print-config src/a.ts", "exec"),
+        ("eslint --init", "exec"),
+        ("eslint --env-info", "exec"),
+        ("eslint --inspect-config", "exec"),
         ("biome check .", "verify"),
         ("npx biome ci .", "verify"),
         ("biome format --write .", "exec"),

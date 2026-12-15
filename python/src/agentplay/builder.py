@@ -83,6 +83,7 @@ _NOT_PROOF_RE = re.compile(
     r"\s(?:--help|-h|--version|-V|--collect-only|--co|--list|--list-tests|--listTests)(?:\s|$)"
     r"|^vitest list\b|^go test\b.*\s-list\b|^tsc\b(?!.*\s(?:-b|--build)(?:\s|$)).*\s-v(?:\s|$)"
     r"|^ruff format\b(?!.*\s--(?:check|diff)\b)|^gofmt\b.*\s-w(?:\s|$)"
+    r"|^eslint\b.*\s(?:-v|--print-config|--init|--env-info|--inspect-config)(?:\s|$)"
 )
 _SEARCH_VERBS = {"grep", "rg", "find", "ls", "tree", "fd", "ag"}
 _READ_VERBS = {"cat", "sed", "head", "tail", "less", "wc", "jq", "nl", "bat"}
