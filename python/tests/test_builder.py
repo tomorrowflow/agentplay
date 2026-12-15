@@ -554,6 +554,10 @@ def test_tool_without_result_is_flagged(tmp_path):
         ("Command timed out", "timeout", None),
         ("claude-opus-5 is temporarily unavailable", "model_unavailable", None),
         ("weird", "other", None),
+        ("This Bash command contains multiple operations. The following part requires approval: git add", "permission_denied", None),
+        ("This command changes directory before running a version-control command and needs approval", "permission_denied", None),
+        ("This command can't be checked before it runs", "permission_denied", None),
+        ("A variable in this command can't be checked before it runs", "permission_denied", None),
     ],
 )
 def test_classify_tool_error(text, cls, code):
@@ -607,10 +611,14 @@ def test_classify_tool_error(text, cls, code):
         ("mypy --version", "exec"),
         (".venv/bin/python -m ruff format .", "exec"),
         (".venv/bin/python -m ruff format --check .", "verify"),
-        ("gh run list --limit 5", "exec"),
-        ("gh pr checks 3", "exec"),
-        ("cat pytest.log", "read"),
-        ("ls tests/ && git status --porcelain", "search"),
+        ("vitest list", "exec"),
+        ("npx jest --listTests", "exec"),
+        ("go test -list . ./...", "exec"),
+        ("tsc -v", "exec"),
+        ("docker run --rm -v /x:/io -w /io ghcr.io/astral-sh/ruff:0.17.0 check docs/a.md", "verify"),
+        ("docker run --rm -v /x:/io -w /io ghcr.io/astral-sh/ruff:0.17.0 format docs/a.md", "exec"),
+        ("docker run --rm -v /x:/io ghcr.io/astral-sh/ruff:0.17.0 --version", "exec"),
+        ("docker run --rm -v /x:/io mycorp/ruffian:1 check .", "exec"),
     ],
 )
 def test_verify_only_matches_the_command_word(cmd, kind):
@@ -629,6 +637,8 @@ def test_git_diff_check_is_a_verify_with_the_git_diff_verb():
         ("git add -A && git commit -q -m x && git diff --check abc..HEAD", "git diff"),
         ("git status --porcelain; git diff --check abc..HEAD && echo clean", "git diff"),
         ("python3 build.py && docker run --rm img ruff check .", "docker run"),
+        ("ls scratch-flow.py; docker run --rm -v /x:/io -w /io ghcr.io/astral-sh/ruff:0.17.0 check docs/a.md", "ruff"),
+        ("docker run --rm -v /x:/w -w /w mypy:1.2 src", "mypy"),
     ],
 )
 def test_a_verify_event_is_named_for_the_command_that_proves_not_the_first_segment(cmd, verb):

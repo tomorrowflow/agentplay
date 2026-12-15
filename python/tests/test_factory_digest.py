@@ -57,10 +57,13 @@ def _write_session(claude_home: Path, project: str, stem: str, steps: list[Step]
         elif what.startswith("skill "):
             name, inp = "Skill", {"skill": what.split()[1]}
         else:
-            name, inp = "Bash", {"command": "rm -rf build" if what == "deny" else what.removeprefix("deny ")}
+            name, inp = "Bash", {"command": "rm -rf build" if what == "deny" else what.removeprefix("deny ").removeprefix("refuse ")}
         denied = what == "deny" or what.startswith("deny ")
-        failed = denied or what.endswith("--fail")
+        refused = what.startswith("refuse ")
+        failed = denied or refused or what.endswith("--fail")
         out = "Permission denied: the user doesn't want to proceed" if denied else "ok"
+        if refused:
+            out = "This Bash command contains multiple operations. The following part requires approval: pytest -q"
         lines.append(rec(when, type="assistant", message={
             "id": f"m{i}", "model": "claude-sonnet-5-5", "role": "assistant",
             "usage": {"input_tokens": tokens, "output_tokens": 5},
@@ -367,6 +370,15 @@ def test_a_refused_check_is_not_a_check_that_ran(env):
         "lastVerifyFailed": False}
     assert card["totals"]["stops"]["permissionDenied"] == 1
     assert card["flags"] == ["no-verify-after-edit", "stopped-on-permission"]
+
+
+def test_a_check_claude_code_refused_without_running_it_is_not_a_failed_proof_run(env):
+    st = env["build"]({_stem(1): (_wb(CARD_A), [
+        (_at(10, 1), "edit", 1), (_at(10, 2), "pytest -q", 1), (_at(10, 3), "refuse cd x && pytest -q", 1),
+    ])})
+    doc = _digest(st, [_card(CARD_A, "A", [_attempt("a", "failed", _at(10, 0), _at(10, 30))], published=_at(11, 0))])
+    verify = _by_id(doc)[CARD_A]["totals"]["verify"]
+    assert (verify["runsAfterLastEdit"], verify["failedAfterLastEdit"], verify["lastVerifyFailed"]) == (1, 0, False)
 
 
 # ---------------------------------------------------------------- fidelity
