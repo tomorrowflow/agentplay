@@ -68,15 +68,22 @@ _VERIFY_RE = re.compile(
     r"\b(pytest|go test|go vet|npm (?:run )?(?:test|build|lint)|pnpm (?:run )?(?:test|check|lint)"
     r"|yarn (?:test|build)|tsc\b|ruff|mypy|make (?:test|check)|cargo (?:test|clippy|check)"
     r"|vitest|jest|just test|git (?:(?:-C \S+|--no-pager) )*diff(?: \S+)* --check\b"
-    r"|swiftlint|swift (?:test|build)\b"
+    r"|swiftlint|swift (?:test|build)\b|eslint\b|biome (?:check|ci)\b|swift-format lint\b"
+    # Formatters prove only in their check form; the rewriting form never matches.
+    r"|black\b(?=.*\s--(?:check|diff)\b)|prettier\b(?=.*\s(?:--check|-c|-l|--list-different)(?:\s|$))"
+    r"|gofmt\b(?=.*\s-[ld](?:\s|$))|cargo fmt\b(?=.*\s--check\b)"
+    r"|(?:npm|pnpm|yarn)(?: run)? (?:format:check|check:format|fmt:check)\b"
     r"|xcodebuild\b.*\s(?:test|build|build-for-testing|test-without-building|analyze)\b)"
 )
 # A run that only lists, prints help or version, collects test names, or rewrites
-# files proves nothing, so it never counts as verification.
+# files proves nothing, so it never counts as verification. A linter's autofix
+# (`ruff check --fix`, `eslint --fix`) still lints and exits non-zero on what it
+# cannot fix, so it stays proof.
 _NOT_PROOF_RE = re.compile(
     r"\s(?:--help|-h|--version|-V|--collect-only|--co|--list|--list-tests|--listTests)(?:\s|$)"
     r"|^vitest list\b|^go test\b.*\s-list\b|^tsc\b(?!.*\s(?:-b|--build)(?:\s|$)).*\s-v(?:\s|$)"
-    r"|^ruff format\b(?!.*\s--(?:check|diff)\b)"
+    r"|^ruff format\b(?!.*\s--(?:check|diff)\b)|^gofmt\b.*\s-w(?:\s|$)"
+    r"|^eslint\b.*\s(?:-v|--print-config|--init|--env-info|--inspect-config)(?:\s|$)"
 )
 _SEARCH_VERBS = {"grep", "rg", "find", "ls", "tree", "fd", "ag"}
 _READ_VERBS = {"cat", "sed", "head", "tail", "less", "wc", "jq", "nl", "bat"}

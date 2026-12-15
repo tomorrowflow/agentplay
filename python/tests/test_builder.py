@@ -633,6 +633,54 @@ def test_verify_only_matches_the_command_word(cmd, kind):
     assert sm.classify("Bash", {"command": cmd}, None)[0] == kind
 
 
+@pytest.mark.parametrize(
+    ("cmd", "kind"),
+    [
+        ("black --check .", "verify"),
+        ("uv run black --check --diff src", "verify"),
+        ("python -m black --check .", "verify"),
+        ("black .", "exec"),
+        ("prettier --check .", "verify"),
+        ("npx prettier --check src", "verify"),
+        ("npx prettier -c src", "verify"),
+        ("prettier --list-different .", "verify"),
+        ("prettier --write .", "exec"),
+        ("npx prettier -w src", "exec"),
+        ("eslint src", "verify"),
+        ("npx eslint . --max-warnings 0", "verify"),
+        ("eslint --fix src", "verify"),  # like `ruff check --fix`: still lints, exits non-zero
+        ("eslint --version", "exec"),
+        ("eslint -v", "exec"),
+        ("eslint --print-config src/a.ts", "exec"),
+        ("eslint --init", "exec"),
+        ("eslint --env-info", "exec"),
+        ("eslint --inspect-config", "exec"),
+        ("biome check .", "verify"),
+        ("npx biome ci .", "verify"),
+        ("biome format --write .", "exec"),
+        ("npm run format:check", "verify"),
+        ("pnpm run format:check", "verify"),
+        ("yarn run format:check", "verify"),
+        ("pnpm format:check", "verify"),
+        ("npm run format", "exec"),
+        ("gofmt -l .", "verify"),
+        ("gofmt -d main.go", "verify"),
+        ("gofmt -l -w .", "exec"),
+        ("gofmt -w .", "exec"),
+        ("cargo fmt --check", "verify"),
+        ("cargo fmt --all -- --check", "verify"),
+        ("cargo fmt", "exec"),
+        ("cargo fmt --all", "exec"),
+        ("swift-format lint -r Sources", "verify"),
+        ("swift-format format -i -r Sources", "exec"),
+        ("echo black --check", "exec"),
+        ("cd /x && black --check . | tail -3", "verify"),
+    ],
+)
+def test_formatter_and_lint_checks_are_proof_but_rewrites_are_not(cmd, kind):
+    assert sm.classify("Bash", {"command": cmd}, None)[0] == kind
+
+
 def test_git_diff_check_is_a_verify_with_the_git_diff_verb():
     kind, _, _, verb = sm.classify("Bash", {"command": "git diff --check origin/main...HEAD"}, None)
     assert (kind, verb) == ("verify", "git diff")
