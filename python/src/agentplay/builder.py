@@ -18,7 +18,7 @@ Redaction contract (raw transcripts never leave the machine):
 * ``path_mode`` = ``dirs_only`` drops file names, ``hashed`` HMACs every segment.
 
 Claude Code is read directly from its JSONL (main transcript plus
-``<session>/subagents/agent-*.jsonl``) because the shared span parser does not
+``<session>/subagents/**/agent-*.jsonl``) because the shared span parser does not
 emit subagent tool calls and only keeps per-turn token totals. Every other agent
 goes through the shared ``LocalSource`` spans (``build_map_from_spans``).
 """
@@ -32,6 +32,7 @@ import hmac
 import json
 import os
 import re
+import shlex
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
@@ -132,14 +133,18 @@ def estimate_cost_usd(
     cache_read: int,
     output: int,
     *,
+    cache_write_1h: int = 0,
     single_request: bool = True,
 ) -> float | None:
     """Advisory per-request cost from the bundled rate card; ``None`` when unpriced.
 
     Standard multipliers when a card has no cache keys:
-    read 0.1x input, write 1.25x input.
+    read 0.1x input, write 1.25x input. 1-hour cache writes are always
+    2x input, the same rule as ``session_pure._component_rates``.
 
     Args:
+        cache_write: 5-minute cache-write tokens.
+        cache_write_1h: 1-hour cache-write tokens, priced separately.
         single_request: False when the token counts sum several requests (a
             turn aggregate). The long-context tier is a per-request property,
             so an aggregate is priced at base rates.
@@ -156,15 +161,21 @@ def estimate_cost_usd(
     inp, out = float(rates["input"]), float(rates["output"])
     cr = float(rates.get("cache_read", inp * 0.1))
     cw = float(rates.get("cache_write", inp * 1.25))
+    cw1h = inp * 2.0
     # Per-request rule: a request
     # whose cache-inclusive input crosses the card's threshold is billed at the
     # long-context tier for the WHOLE request (gpt-6-astra, gpt-6-luna).
     threshold = rates.get("long_context_threshold")
-    if single_request and threshold is not None and fresh + cache_write + cache_read > threshold:
+    total_in = fresh + cache_write + cache_write_1h + cache_read
+    if single_request and threshold is not None and total_in > threshold:
         in_mult = float(rates["long_context_input_multiplier"])
-        inp, cr, cw = inp * in_mult, cr * in_mult, cw * in_mult
+        inp, cr, cw, cw1h = inp * in_mult, cr * in_mult, cw * in_mult, cw1h * in_mult
         out *= float(rates["long_context_output_multiplier"])
-    return round((fresh * inp + cache_write * cw + cache_read * cr + output * out) / 1e6, 6)
+    return round(
+        (fresh * inp + cache_write * cw + cache_write_1h * cw1h + cache_read * cr + output * out)
+        / 1e6,
+        6,
+    )
 
 
 def _cost_from_events(model: str | None, events: list[dict[str, Any]]) -> float | None:
@@ -180,9 +191,10 @@ def _cost_from_events(model: str | None, events: list[dict[str, Any]]) -> float 
         cost = estimate_cost_usd(
             e.get("model") or model,
             int(e.get("input_tokens") or 0),
-            int(e.get("cache_write_5m_tokens") or 0) + int(e.get("cache_write_1h_tokens") or 0),
+            int(e.get("cache_write_5m_tokens") or 0),
             int(e.get("cache_read_tokens") or 0),
             int(e.get("output_tokens") or 0),
+            cache_write_1h=int(e.get("cache_write_1h_tokens") or 0),
         )
         if cost is None:
             return None
@@ -797,30 +809,95 @@ def classify(
 # Closed vocabularies: only these class names (and an exit code) ever leave the
 # machine; the error text itself is read locally to classify and then dropped.
 _TOOL_ERROR_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # Claude Code refused before running: a command it can't statically check,
+    # a compound command with a part needing approval, a built-in guard, or the
+    # auto-mode classifier. Kept apart from permission_denied and blocked, whose
+    # per-command counts drive "allow <verb>" suggestions an allow rule can't fix.
+    (
+        "needs_approval",
+        (
+            "following part requires approval",
+            "following parts require approval",
+            "command requires approval",
+            "require explicit approval to ensure paths are evaluated correctly",
+            "' needs approval.",
+            "can't be checked before it runs",
+            "changes directory before running",
+            "(expansion obfuscation)",
+            "backslash-escaped whitespace",
+            "built-in Claude Code safety check",
+            "auto mode classifier",
+            "auto mode cannot determine",
+            "was blocked. For security, Claude Code",
+            # Bash's foreground-sleep guard; an allow rule can't lift it.
+            "<tool_use_error>Blocked: sleep ",
+            "Do not chain shorter sleeps",
+        ),
+    ),
     (
         "permission_denied",
         (
             "doesn't want to proceed",
+            "doesn't want to take this action",
             "user rejected",
             "Permission denied",
+            "permission denied",
             "permission to use",
+            "Permission to use",
             "not allowed",
-            "requires approval",
-            "changes directory before running",
-            "can't be checked before it runs",
+            "Claude requested permissions to",
         ),
     ),
     ("blocked", ("<tool_use_error>Blocked", "blocked by", "Blocked:")),
+    ("patch_failed", ("apply_patch verification failed",)),
     ("validation", ("InputValidationError", "invalid input", "Invalid tool parameters")),
     ("timeout", ("timed out", "Timeout", "timeout")),
     ("model_unavailable", ("temporarily unavailable", "model is unavailable")),
     ("rate_limit", ("rate limit", "Rate limit", " 429")),
     ("api_error", ("API Error",)),
     ("stale_file", ("has been modified since", "File has not been read yet")),
-    ("not_found", ("not found", "No such file", "does not exist", "ENOENT")),
-    ("interrupted", ("interrupted", "Interrupted")),
+    ("not_found", ("not found", "Not Found", "No such file", "No such tool available", "does not exist", "ENOENT")),
+    (
+        "interrupted",
+        ("interrupted", "Interrupted", "aborted before completion", "permission request aborted"),
+    ),
 )
-_EXIT_RE = re.compile(r"^\s*Exit code (\d+)")
+# Browser-driving MCP servers (Claude in Chrome, Claude's browser, Playwright,
+# Puppeteer, Browser MCP, Browserbase/Stagehand, Browserless, Hyperbrowser),
+# matched on the server name only: their failures are "browser"
+# whatever the message says, because much of that text is written by the model.
+_BROWSER_SERVER_RE = re.compile(r"(?:^|[-_. ])(?:chrome|chromium|selenium|webdriver|browser|playwright|puppeteer|browsermcp|browserbase|browserbasehq|browserless|hyperbrowser|stagehand)(?:$|[-_. ])", re.I)
+# Text that only Claude Code's own wrapper writes (approval, rejection, argument
+# validation, hooks, guards). On a browser tool only these beat "browser": the
+# rest is page description, where "blocked by an overlay" is not a refusal.
+_WRAPPER_MARKERS: tuple[str, ...] = (
+    "doesn't want to proceed",
+    "doesn't want to take this action",
+    "Permission to use",
+    "Claude requested permissions to",
+    "InputValidationError",
+    "<tool_use_error>",
+    "hook error",
+    "permission request aborted",
+    "auto mode classifier",
+    "auto mode cannot determine",
+    "built-in Claude Code safety check",
+    # Claude Code's own approval refusals; looser phrasing such as
+    # "' needs approval." stays out because page text can say it too.
+    "following part requires approval",
+    "following parts require approval",
+    "require explicit approval to ensure paths are evaluated correctly",
+    "can't be checked before it runs",
+    "was blocked. For security, Claude Code",
+)
+# Claude in Chrome's per-site permission refusals ("Permission denied for
+# reading pages on this domain", ...): the extension's text, not page text.
+_SITE_DENIED_RE = re.compile(r"\s*(?:Error: )?Permission denied for [^\n]{1,80}? on this domain")
+# Claude Code starts a failed Bash result with "Exit code N".
+_EXIT_RE = re.compile(r"^\s*Exit code (-?\d{1,10})\b")
+# A line of its own elsewhere in the output: Codex "Process exited with code N",
+# Gemini CLI "Exit Code: N", Command Code "Exit code: N".
+_LATER_EXIT_RE = re.compile(r"^(?:Process exited with code|Exit [Cc]ode:?) (-?\d{1,10})\s*$", re.M)
 _API_ERROR_FIELD = {
     "rate_limit": "rate_limit",
     "server_error": "server_error",
@@ -848,11 +925,27 @@ def _flat_text(content: Any, limit: int = 600) -> str:
     return str(content or "")[:limit]
 
 
-def classify_tool_error(text: str) -> tuple[str, int | None]:
+def classify_tool_error(text: str, server: str | None = None) -> tuple[str, int | None]:
+    """Error class (and exit code) of a failed call; `server` is its MCP server, if any."""
+    cls, code = _classify_error_text(text)
+    if server and _BROWSER_SERVER_RE.search(server):
+        wrapper = any(m in text for m in _WRAPPER_MARKERS) or bool(_SITE_DENIED_RE.match(text))
+        return (cls, code) if wrapper else ("browser", None)
+    return cls, code
+
+
+def _classify_error_text(text: str) -> tuple[str, int | None]:
     m = _EXIT_RE.match(text)
     if m:
         return "exit_code", int(m.group(1))
+    m = _LATER_EXIT_RE.search(text)
+    if m and int(m.group(1)) != 0:
+        return "exit_code", int(m.group(1))
+    # A user's own hook text is theirs, not Claude Code's: never needs_approval.
+    hook = "hook error" in text
     for cls, pats in _TOOL_ERROR_PATTERNS:
+        if hook and cls == "needs_approval":
+            continue
         if any(p in text for p in pats):
             return cls, None
     return "other", None
@@ -1079,7 +1172,7 @@ def pr_create_intent(tool: str, inp: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-_HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_SEGMENT_HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
 
 
 def _command_segments(cmd: str) -> list[str]:
@@ -1094,8 +1187,490 @@ def _command_segments(cmd: str) -> list[str]:
                 pending.pop(0)
             continue
         lines.append(line)
-        pending = [(m.group(1) == "-", m.group(3)) for m in _HEREDOC_RE.finditer(line)]
+        pending = [(m.group(1) == "-", m.group(3)) for m in _SEGMENT_HEREDOC_RE.finditer(line)]
     return re.split(r"&&|;|\|\||\n", "\n".join(lines))
+
+
+# ---------------------------------------------------------------- shell file ops
+# Which files a shell command changes is read from the command the way the shell
+# reads it, never from raw text: heredoc bodies are file content (not commands),
+# quoted text is one argument (a `;` or `>` inside it is not syntax), and pipes and
+# redirects are operators (not file names). Anything that can't be known from the
+# text alone — `$VAR`, globs, command substitution, an unparseable command — records
+# nothing: a missing entry undercounts, a wrong one is false information.
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+# Programs that run a script given as an argument: `bash -lc S`, `cmd /c S`, …
+_WRAPPER_SHELLS = _SHELLS | {"powershell", "pwsh", "cmd"}
+_SCRIPT_FLAG_RE = re.compile(r"-[a-z]*c|-command|/c|/k", re.I)
+_SHELL_PREFIXES = {"sudo", "command", "builtin", "exec", "nohup", "time", "then", "do",
+                   "else", "elif", "if", "while", "until", "!", "{", "}"}
+_SEPARATOR_CHARS = set(";&|\n()")
+_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*\\?(['\"]?)([^\s'\";&|<>()\\]+)\2")
+_UNKNOWN_ARG_RE = re.compile("[$`*?\\[\\]{}\ue0ff]")
+_NUMBER_RE = re.compile(r"[\d.]+(s|ms|h|m|x|%)?")
+_SHELL_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+# `$NAME` / `${NAME}`; inside double quotes the `$` is the _QUOTED_DOLLAR marker.
+_VAR_RE = re.compile(
+    "([$\ue0ff])(?:[{\ue00b]([A-Za-z_][A-Za-z0-9_]*)[}\ue00c]|([A-Za-z_][A-Za-z0-9_]*))"
+)
+_WINDOWS_BASE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_WINDOWS_PATH_RE = re.compile(r"(?<![\w$:])[A-Za-z]:\\\w")
+# Options that take the next word as their value, so it isn't a file operand.
+_VALUE_OPTIONS = {"touch": {"-d", "-r", "-t"}, "cp": {"-S"}, "mv": {"-S"}}
+# A shell token parse is quadratic in the longest word; past this, give up.
+_MAX_SHELL_CHARS = 100_000
+_SUBSHELL_OPEN, _SUBSHELL_CLOSE = "(", ")"
+_PUNCT_CHARS = set("();<>|&\n")
+_PUNCT_SPLIT_RE = re.compile(r"\(+|\)+|[;\n]+|[<>&|]+")
+_QUOTED_OR_COMMENT_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"|(?:^|(?<=\s))#[^\n]*")
+# Quoted or backslash-escaped punctuation is text, not syntax: it's swapped for
+# private-use characters before tokenizing so `grep ">" f` never reads as a redirect.
+_MASK = {c: chr(0xE000 + k) for k, c in enumerate("();<>|&[]*?{}~$\"")}
+# A `$` inside double quotes still expands, but its value isn't word-split or globbed.
+_QUOTED_DOLLAR = "\ue0ff"
+_UNMASK = str.maketrans({**{v: k for k, v in _MASK.items()}, _QUOTED_DOLLAR: "$"})
+_GLOB_OR_SPACE_RE = re.compile("[\\s*?\\[" + _MASK["*"] + _MASK["?"] + _MASK["["] + "]")
+
+
+def _unmask(text: str) -> str:
+    return text.translate(_UNMASK)
+
+
+def _program_name(word: str) -> str:
+    name = re.split(r"[\\/]", word)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _shell_script(argv: list[str]) -> str | None:
+    """The script a wrapper runs: `bash -lc S`, `env bash -c S`, `pwsh -Command S`, `cmd /c S`."""
+    i = 0
+    if argv and _program_name(argv[0]) == "env":
+        i = 1
+        while i < len(argv) and (argv[i].startswith("-") or "=" in argv[i]):
+            i += 1
+    if i >= len(argv) or _program_name(argv[i]) not in _WRAPPER_SHELLS:
+        return None
+    powershell = _program_name(argv[i]) in ("powershell", "pwsh")
+    j = i + 1
+    while j < len(argv) - 1:
+        a = argv[j]
+        if _SCRIPT_FLAG_RE.fullmatch(a) and not (powershell and a.lower() == "/c"):
+            return argv[j + 1]
+        if powershell:
+            j += 1  # `-ExecutionPolicy Bypass`, `-NoProfile`: options may come first
+            continue
+        if a in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            j += 2  # `bash -o pipefail -c S`
+            continue
+        if not a.startswith(("-", "/")):
+            return None  # `bash script.sh`: the script's contents aren't in the text
+        j += 1
+    return None
+
+
+def _strip_heredocs(cmd: str, windows: bool = False) -> str:
+    """Prepare a command for tokenizing: drop heredoc bodies and `#` comments, and mask
+    quoted or escaped punctuation.
+
+    The `<<WORD` operator itself is replaced by a space: it feeds stdin and names
+    no file. Only a `<<` outside quotes and arithmetic opens a heredoc, so Python's
+    `x << 2` in a quoted script or `$((1<<2))` is left alone — but `"$( … )"` is shell
+    again, so `git commit -m "$(cat <<'EOF' … EOF)"` loses its body too. On Windows a
+    backslash is a path separator, not an escape.
+    """
+    out: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    # Context stack: "" top level, "$(" a substitution inside double quotes (with
+    # its paren depth and where its text starts), "((" arithmetic (paren depth),
+    # or the open quote character.
+    stack: list[list[Any]] = [["", 0]]
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        kind = stack[-1][0]
+        if kind == "'":
+            if c == "'":
+                stack.pop()
+                out.append(c)
+            else:
+                out.append(_MASK.get(c, c))
+            i += 1
+            continue
+        if kind == '"':
+            if c == "\\" and i + 1 < n:
+                nxt = cmd[i + 1]
+                if windows:
+                    if nxt == '"':  # `\"` is a literal quote even to PowerShell and cmd
+                        out.append(_MASK['"'])
+                        i += 2
+                        continue
+                elif nxt in '"\\`':
+                    out.append(c + nxt)  # the tokenizer applies these escapes itself
+                    i += 2
+                    continue
+                elif nxt in "$\n" or nxt in _MASK:
+                    out.append("" if nxt == "\n" else _MASK[nxt])
+                    i += 2
+                    continue
+            if cmd.startswith("$(", i) and not cmd.startswith("$((", i):
+                out.append(_QUOTED_DOLLAR + "(")
+                stack.append(["$(", 0, len(out)])
+                i += 2
+                continue
+            if c == '"':
+                stack.pop()
+                out.append(c)
+            else:
+                out.append(_QUOTED_DOLLAR if c == "$" else _MASK.get(c, c))
+            i += 1
+            continue
+        if kind == "((":
+            if c == "(":
+                stack[-1][1] += 1
+            elif c == ")":
+                if stack[-1][1] == 0 and cmd.startswith("))", i):
+                    stack.pop()
+                    out.append("))")
+                    i += 2
+                    continue
+                stack[-1][1] = max(stack[-1][1] - 1, 0)
+            out.append(c)
+            i += 1
+            continue
+        # Unquoted: the top level or inside `"$( … )"`.
+        if c == "\\" and not windows and i + 1 < n:
+            nxt = cmd[i + 1]
+            out.append(_MASK[nxt] if nxt in _MASK else cmd[i : i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            stack.append([c, 0])
+            out.append(c)
+            i += 1
+            continue
+        if cmd.startswith("((", i):
+            stack.append(["((", 0])
+            out.append("((")
+            i += 2
+            continue
+        if kind == "$(":
+            if c == "(":
+                stack[-1][1] += 1
+            elif c == ")":
+                if stack[-1][1] == 0:
+                    # `"… $(cmd "arg") …"` is one quoted word to the tokenizer, which
+                    # can't nest quotes: keep the word, drop the substitution's text.
+                    del out[stack.pop()[2] :]
+                    out.append(":)")
+                    i += 1
+                    continue
+                stack[-1][1] -= 1
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if cmd.startswith("<<", i) and not cmd.startswith("<<<", i):
+            m = _HEREDOC_RE.match(cmd, i)
+            if m:
+                pending.append((m.group(3), bool(m.group(1))))
+                out.append(" ")
+                i = m.end()
+                continue
+        if c == "\n" and pending:
+            out.append("\n")
+            i += 1
+            for delim, strip_tabs in pending:
+                while i < n:
+                    j = cmd.find("\n", i)
+                    line = cmd[i : n if j < 0 else j].rstrip("\r")
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip("\t") if strip_tabs else line) == delim:
+                        break
+            pending = []
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _shell_tokens(cmd: str, windows: bool = False) -> list[str] | None:
+    """Shell words and operators; None when the command can't be parsed.
+
+    Words keep quoted punctuation masked; `_unmask` a word before using it as text.
+    """
+    text = _strip_heredocs(cmd, windows)
+    if not windows:
+        text = text.replace("\\\n", "")  # a line continuation joins the two lines
+    if len(text) > _MAX_SHELL_CHARS:
+        return None
+    lex = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if windows:
+        lex.escape = ""
+    try:
+        tokens = list(lex)
+    except ValueError:  # unbalanced quotes, e.g. a truncated command
+        return None
+    # shlex glues neighbouring punctuation (`)>`, `))>`, `&&(`): split it into
+    # parens, separators and redirect operators.
+    out: list[str] = []
+    for t in tokens:
+        if t and set(t) <= _PUNCT_CHARS and len(t) > 1:
+            out.extend(_PUNCT_SPLIT_RE.findall(t))
+        else:
+            out.append(t)
+    return out
+
+
+def _shell_file_ops(cmd: str, base: str | None, depth: int = 0) -> dict[str, str]:
+    # A Windows path in the base folder or the command means `\` separates paths.
+    windows = bool(base and _WINDOWS_BASE_RE.match(base)) or bool(
+        _WINDOWS_PATH_RE.search(_QUOTED_OR_COMMENT_RE.sub(" ", cmd))
+        or (not base and os.name == "nt")
+    )
+    tokens = _shell_tokens(cmd, windows)
+    if tokens is None:
+        return {}
+    ops: dict[str, str] = {}
+    base_known = True  # False after `cd $VAR`: relative paths can't be resolved
+    env: dict[str, str] = {}  # `S=/abs/dir` set earlier in this same command
+    dirstack: list[tuple[str | None, bool]] = []  # `pushd` / `popd`
+
+    def _expand(a: str, split_check: bool = True) -> str | None:
+        """Substitute known variables; None if an unquoted one would be word-split or globbed."""
+        unsafe = False
+
+        def sub(m: re.Match[str]) -> str:
+            nonlocal unsafe
+            value = env.get(m.group(2) or m.group(3))
+            if value is None:
+                return m.group(0)
+            if split_check and m.group(1) == "$" and _GLOB_OR_SPACE_RE.search(value):
+                unsafe = True
+            return value
+
+        out = _VAR_RE.sub(sub, a)
+        return None if unsafe else out
+
+    def _path(a: str) -> str | None:
+        # Variables expand to their still-masked values; quoted `[`, `*`, `{` or `~`
+        # stay masked through the checks, so only a bare glob fails and only a bare
+        # `~` expands to the home folder.
+        a = _expand(a) if _VAR_RE.search(a) else a
+        if not a or _UNKNOWN_ARG_RE.search(a):
+            return None
+        a = _unmask(os.path.expanduser(a))
+        if a == "/dev" or a.startswith("/dev/"):
+            return None  # checked before normpath, which turns it into `\dev\…` on Windows
+        if _isabs(a):
+            return os.path.normpath(a)
+        if not base_known:
+            return None
+        return os.path.normpath(os.path.join(base, a) if base else a)
+
+    # Split into simple commands: (words, [(redirect operator, target)]), with
+    # subshell open/close markers between them.
+    commands: list[tuple[list[str], list[tuple[str, str]]] | str] = []
+    words: list[str] = []
+    redirects: list[tuple[str, str]] = []
+    i, arith, test = 0, 0, False
+    case: list[str] = []  # per open `case`: "head", "pattern" or "body"
+    while i < len(tokens):
+        t = tokens[i]
+        operator = bool(t) and set(t) <= _SEPARATOR_CHARS
+        # `(( a > b ))` and `$(( … ))` compare, they don't redirect.
+        if not arith and operator and "((" in t:
+            arith = t.count("(") - t.count(")")
+            i += 1
+            continue
+        if arith:
+            if operator:
+                arith += t.count("(") - t.count(")")
+                if arith <= 0:
+                    # Parens left over close enclosing subshells, as in `$(… $((1+2)))`.
+                    commands.append((words, redirects))
+                    words, redirects = [], []
+                    commands.extend(_SUBSHELL_CLOSE for _ in range(-arith))
+                    arith = 0
+            i += 1
+            continue
+        if t == "[[":
+            test = True  # `&&` and `||` inside `[[ … ]]` don't end it
+        elif t == "]]":
+            test = False
+        elif t == "case" and not words:
+            case.append("head")
+        elif t == "in" and case and case[-1] == "head":
+            case[-1] = "pattern"
+        elif t == "esac" and case:
+            case.pop()
+        if operator:
+            commands.append((words, redirects))
+            words, redirects = [], []
+            parens = [ch for ch in t if ch in "()"]
+            if case and case[-1] == "pattern" and ")" in parens:
+                parens = []  # `a)` / `(a)` end a case pattern, not a subshell
+                case[-1] = "body"
+            elif case and case[-1] == "body" and t.startswith((";;", ";&")):
+                case[-1] = "pattern"
+            commands.extend(parens)
+            i += 1
+            continue
+        if t and set(t) <= set("<>&|") and ("<" in t or ">" in t):
+            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if words and words[-1].isdigit():
+                words.pop()  # the fd number in `2>`
+            if target and set(target) <= _PUNCT_CHARS:
+                i += 1  # `<(cmd)` / `>(cmd)`: process substitution, no file
+                continue
+            if not test:  # inside `[[ a > b ]]`, `>` compares strings
+                redirects.append((t, target))
+            i += 2
+            continue
+        words.append(t)
+        i += 1
+    commands.append((words, redirects))
+
+    # `( … )` and `$( … )` run in a subshell: a `cd` or variable set inside
+    # doesn't outlive it.
+    saved: list[tuple[str | None, bool, dict[str, str]]] = []
+    for item in commands:
+        if item == _SUBSHELL_OPEN:
+            saved.append((base, base_known, dict(env)))
+            continue
+        if item == _SUBSHELL_CLOSE:
+            if saved:
+                base, base_known, env = saved.pop()
+            continue
+        w, reds = item
+        if w and w[0] == "export":
+            w = w[1:]
+        if w and not reds and all(_SHELL_ASSIGN_RE.match(x) for x in w):
+            # A bare `NAME=value` sets a shell variable; only a literal value is kept.
+            for x in w:
+                name, value = x.split("=", 1)
+                if name.endswith("+"):  # `NAME+=more` appends: no longer a known literal
+                    env.pop(name[:-1], None)
+                    continue
+                value = _expand(value, split_check=False) if _VAR_RE.search(value) else value
+                if value and not _UNKNOWN_ARG_RE.search(value):
+                    env[name] = value
+                else:
+                    env.pop(name, None)
+            continue
+        for op, target in reds:
+            if (
+                ">" in op
+                and not op.startswith("<")
+                and target
+                and not set(target) <= _SEPARATOR_CHARS | set("<>&")
+                and not target.startswith(("/dev/", "&"))
+                and not (op.endswith("&") and (target.isdigit() or target == "-"))
+                and not _NUMBER_RE.fullmatch(target)
+            ):
+                p = _path(target)
+                if p:
+                    ops.setdefault(p, "modify" if ">>" in op else "create")
+        while w and _SHELL_ASSIGN_RE.match(w[0]):
+            w = w[1:]  # `A=1 rm x`
+        while w and w[0] in _SHELL_PREFIXES:
+            w = w[1:]
+        if not w:
+            continue
+        head = os.path.basename(w[0])
+        if head in ("for", "select", "read"):
+            # A loop or `read` rebinds its variables: a literal set earlier is stale.
+            for name in (w[1:2] if head != "read" else w[1:]):
+                env.pop(name, None)
+            continue
+        script = _shell_script(w)
+        if script is not None:
+            if depth < 3:
+                # The outer double quotes expand `$X` before the inner shell runs: put in
+                # what's known, and make the rest unknown (a backtick) rather than `$`.
+                script = _expand(script, split_check=False) if _VAR_RE.search(script) else script
+                script = _unmask((script or "").replace(_QUOTED_DOLLAR, "`"))
+                inner = _shell_file_ops(script, base if base_known else None, depth + 1)
+                for p, op in inner.items():
+                    if base_known or _isabs(p):  # unknown folder: relative paths can't resolve
+                        ops.setdefault(p, op)
+            continue
+        if head in ("cd", "pushd", "popd"):
+            rest = [a for a in w[1:] if not a.startswith("-") or a == "-"]
+            if head == "popd":
+                base, base_known = dirstack.pop() if dirstack else (base, False)
+                continue
+            if "-" in rest or (head == "pushd" and not rest):
+                base_known = False  # back to a folder the text doesn't name
+                continue
+            if head == "pushd":
+                dirstack.append((base, base_known))
+            new_base = _path(rest[0] if rest else "~")
+            base, base_known = (new_base, True) if new_base else (base, False)
+            continue
+        if head == "git" and len(w) > 1:
+            sub = [a for a in w[1:] if not a.startswith("-")]
+            if sub[:1] not in (["rm"], ["mv"]):
+                continue
+            if sub[0] == "rm" and "--cached" in w:
+                continue  # only unstages: the file stays on disk
+            w = w[w.index(sub[0]) :]
+            head = sub[0]
+        if head in ("cp", "mv") and any(
+            re.match(r"-[A-Za-z]*t|--target", a) for a in w[1:]
+        ):
+            continue  # `-t DIR` names the target first: not worth guessing
+        args: list[str] = []
+        options_done, skip_next = False, False
+        value_opts = _VALUE_OPTIONS.get(head, set())
+        for a in w[1:]:
+            if skip_next:
+                skip_next = False
+            elif a == "--" and not options_done:
+                options_done = True
+            elif options_done or not a.startswith("-"):
+                args.append(a)  # `foo=bar` is a valid file name
+            elif a in value_opts:
+                skip_next = True
+        paths = [_path(a) for a in args]
+        if head in ("cp", "mv") and len(paths) >= 2 and paths[-1]:
+            raw_dest = _unmask(args[-1])
+            raw_sources = [_unmask(a) for a in args[:-1]]
+            if any(
+                r in (".", "..") or r.endswith(("/", "\\", "/.", "/..")) for r in raw_sources
+            ):
+                # `cp -r src/. dest/` copies contents; `cp -r a/ b/` depends on whether
+                # b exists. Only the two-operand form is kept, naming the destination.
+                if len(paths) != 2:
+                    continue
+            elif len(paths) > 2 or raw_dest.endswith(("/", "\\")) or raw_dest in (".", ".."):
+                # Into a folder: each source keeps its name there.
+                sources = [p for p in paths[:-1] if p]
+                if len(sources) != len(paths) - 1:
+                    continue
+                for src in sources:
+                    if head == "mv":
+                        ops[src] = "rename-from"
+                    dest = os.path.join(paths[-1], os.path.basename(src))
+                    ops[os.path.normpath(dest)] = "rename-to" if head == "mv" else "create"
+                continue
+        if head in ("rm", "rmdir", "unlink"):
+            for p in paths:
+                if p:
+                    ops[p] = "delete"
+        elif head == "mv" and len(paths) >= 2 and all(paths):
+            for p in paths[:-1]:
+                ops[p] = "rename-from"
+            ops[paths[-1]] = "rename-to"
+        elif head == "cp" and len(paths) >= 2 and paths[-1]:
+            ops[paths[-1]] = "create"
+        elif head == "touch":
+            for p in paths:
+                if p:
+                    ops.setdefault(p, "create")
+    return ops
 
 
 def file_ops(tool: str, inp: dict[str, Any], cwd: str | None) -> dict[str, str]:
@@ -1117,57 +1692,15 @@ def file_ops(tool: str, inp: dict[str, Any], cwd: str | None) -> dict[str, str]:
     if tool in SHELL_TOOLS:
         cmd = inp.get("command") or inp.get("cmd") or ""
         if isinstance(cmd, list):
-            cmd = " ".join(str(c) for c in cmd)
-        base = inp.get("workdir") or cwd
-        m = _CD_RE.match(str(cmd))
-        if m:
-            base = os.path.expanduser(m.group(2).strip())
-        for seg in _command_segments(str(cmd)):
-            w = _cmd_words(seg)
-            if not w:
-                continue
-            h = os.path.basename(w[0])
-            args = [a for a in w[1:] if not a.startswith("-")]
-            if h == "git" and args[:1] in (["rm"], ["mv"]):
-                h, args = args[0], args[1:]
-            ab = [
-                os.path.normpath(a if _isabs(a) or not base else os.path.join(base, a))
-                for a in args
-            ]
-            if h in ("rm", "rmdir", "unlink"):
-                for a in ab:
-                    ops[a] = "delete"
-            elif h == "mv" and len(ab) >= 2:
-                for a in ab[:-1]:
-                    ops[a] = "rename-from"
-                ops[ab[-1]] = "rename-to"
-            elif h == "cp" and len(ab) >= 2:
-                ops[ab[-1]] = "create"
-            elif h == "touch":
-                for a in ab:
-                    ops.setdefault(a, "create")
-            # Path-safe characters only: a permissive class also matches Python f-string
-            # alignment specs (`{x:>7.0f}`) as a false "redirect target"; this excludes
-            # {}, (), quotes, $ outright. `:` is excluded from the lookbehind too, since
-            # a real shell redirect is never preceded by one, but an f-string spec always is.
-            # Nor by another `>`: a merge-conflict marker (`>>>>>>> <sha>`) in a heredoc
-            # is not a write.
-            for red in re.findall(r"(?<![0-9&:>])>{1,2}\s*([\w./@+-]+)", seg):
-                # Excludes bare numbers, incl. decimals/durations: `[ "$rc" > 1 ]`, and
-                # `echo "$val > $threshold" | bc -l` (a common bash float-comparison
-                # idiom) are numeric comparisons, not redirects — a real redirect
-                # target is never a bare number in practice, so this is a safe, cheap
-                # guard against exactly that ambiguity (regex alone can't tell `>`
-                # apart from a comparison operator).
-                if (
-                    red in ("/dev/null", "&1", "&2")
-                    or re.fullmatch(r"[\d.]+(s|ms|h|m|x|%)?", red)
-                ):
-                    continue
-                ops.setdefault(
-                    _abs(red if _isabs(red) or not base else os.path.join(base, red)),
-                    "modify" if ">>" in seg else "create",
-                )
+            argv = [str(c) for c in cmd]
+            # Codex passes `["bash", "-lc", "<script>"]`: the script is the command.
+            script = _shell_script(argv)
+            if script is None and len(argv) == 1:
+                script = argv[0]  # `["rm a.txt"]`: one string is already a command line
+            cmd = script if script is not None else shlex.join(argv)
+        base = inp.get("workdir")
+        base = base if isinstance(base, str) and base else cwd
+        ops.update(_shell_file_ops(str(cmd), base if isinstance(base, str) else None))
     return ops
 
 
@@ -1790,9 +2323,6 @@ class MapBuilder:
     def add(self, ev: dict[str, Any], ts: float | None) -> dict[str, Any]:
         ev["_ts"] = ts
         ev.setdefault("err", False)
-        if len(self.events) >= MAX_EVENTS:
-            self.truncated = True
-            return ev
         self.events.append(ev)
         return ev
 
@@ -1976,6 +2506,9 @@ class MapBuilder:
         """
         fresh = int(usage.get("input_tokens") or 0)
         cw = int(usage.get("cache_creation_input_tokens") or 0)
+        # Nested TTL split; without it every write is priced at the 5m rate.
+        nested = usage.get("cache_creation") or {}
+        w1h = min(int(nested.get("ephemeral_1h_input_tokens") or 0), cw)
         cr = int(usage.get("cache_read_input_tokens") or 0)
         out = int(usage.get("output_tokens") or 0)
         ev: dict[str, Any] = {
@@ -1989,7 +2522,9 @@ class MapBuilder:
         }
         cost = _cost_from_events(model, cost_events) if cost_events else None
         if cost is None:
-            cost = estimate_cost_usd(model, fresh, cw, cr, out, single_request=not aggregate)
+            cost = estimate_cost_usd(
+                model, fresh, cw - w1h, cr, out, cache_write_1h=w1h, single_request=not aggregate
+            )
         if cost is not None:
             ev["cost"] = cost
         for k, v in (meta or {}).items():
@@ -2099,22 +2634,18 @@ class MapBuilder:
             e for e in self.events if e.get("_ts") is None
         ]
         evs.sort(key=lambda e: e["_ts"] if e["_ts"] is not None else float("inf"))
-        derived = self._derive(evs)
-        room = max(MAX_EVENTS - len(evs), 0)  # raw events are already capped in add()
-        if len(derived) > room:
-            derived = derived[:room]
-            self.truncated = True
-        evs.extend(derived)
+        evs.extend(self._derive(evs))
         evs.sort(key=lambda e: e["_ts"] if e["_ts"] is not None else float("inf"))
         switches = self._assign_models(evs)
-        room = max(MAX_EVENTS - len(evs), 0)
-        if len(switches) > room:
-            switches = switches[:room]
-            self.truncated = True
         if switches:
             evs.extend(switches)
             evs.sort(key=lambda e: e["_ts"] if e["_ts"] is not None else float("inf"))
+        all_evs = evs
+        if len(evs) > MAX_EVENTS:
+            evs = evs[:MAX_EVENTS]
+            self.truncated = True
         t0 = next((e["_ts"] for e in evs if e["_ts"] is not None), None)
+        t_end = next((e["_ts"] for e in reversed(all_evs) if e["_ts"] is not None), None)
         last_t = 0
         for i, e in enumerate(evs):
             for private in ("_intents", "_cwd", "_prIntent"):
@@ -2140,9 +2671,9 @@ class MapBuilder:
                 e["ref"] = ref["seq"]
         self._mark_retries(evs)
         tasks = self._assign_tasks(evs, t0)
-        # A PR-creating call past MAX_EVENTS never got a home (add() drops it without a
-        # seq once truncated) — the PR still happened, but there's no event to link it
-        # to, so it's dropped from the list rather than crashing the whole build.
+        # A PR-creating call past the MAX_EVENTS cut has no seq — the PR still happened,
+        # but there's no event to link it to, so it's dropped from the list rather than
+        # crashing the whole build.
         kept: list[dict[str, Any]] = []
         for pr in self.prs_created:
             ev_ref = pr.pop("_ev")
@@ -2166,7 +2697,7 @@ class MapBuilder:
                 outcome=classify_outcome(mine, self.last_agent_text.get(a["id"], "")),
             )
         agents = [a for a in self.agents if "start" in a]
-        llm = [e for e in evs if e["kind"] == "llm"]
+        llm = [e for e in all_evs if e["kind"] == "llm"]
         prs = [dict(pr) for pr in self.prs_created]
         created_numbers = [pr["number"] for pr in prs]
         for pr in prs:
@@ -2180,11 +2711,11 @@ class MapBuilder:
                 elif created_numbers.count(pr["number"]) != 1:
                     continue  # a repo-less outcome is only attributable when unambiguous
                 pr["state"] = "merged" if e["kind"] == "pr_merge" else "closed"
-        users = [e for e in evs if e["kind"] == "user" and e["agent"] == "main"]
+        users = [e for e in all_evs if e["kind"] == "user" and e["agent"] == "main"]
 
         def _n(kind: str, **match: Any) -> int:
             return sum(
-                1 for e in evs if e["kind"] == kind and all(e.get(k) == v for k, v in match.items())
+                1 for e in all_evs if e["kind"] == kind and all(e.get(k) == v for k, v in match.items())
             )
 
         doc = {
@@ -2192,25 +2723,25 @@ class MapBuilder:
             "session": {
                 **session,
                 "startedAt": _iso(t0) if t0 else session.get("startedAt"),
-                "durationMs": evs[-1]["t"] if evs else 0,
+                "durationMs": int((t_end - t0) * 1000) if t0 is not None and t_end is not None else 0,
                 "models": sorted({e["model"] for e in llm if e.get("model")}),
                 "pathMode": self.path_mode,
                 "truncated": self.truncated,
                 "outcome": classify_outcome(evs, self.last_agent_text.get("main", "")),
             },
             "totals": {
-                "calls": sum(1 for e in evs if e["kind"] not in _NON_CALL_KINDS),
+                "calls": sum(1 for e in all_evs if e["kind"] not in _NON_CALL_KINDS),
                 "requests": len(llm),
-                "userTurns": sum(1 for e in evs if e["kind"] == "user"),
+                "userTurns": sum(1 for e in all_evs if e["kind"] == "user"),
                 "subagents": len(agents) - 1 if agents else 0,
-                "errors": sum(1 for e in evs if e.get("err")),
+                "errors": sum(1 for e in all_evs if e.get("err")),
                 "tokens": sum(e["in"] + e["cw"] + e["cr"] + e["out"] for e in llm),
                 "costUsd": round(sum(e.get("cost", 0.0) for e in llm), 4),
                 "filesTouched": len(self.files),
                 "prsCreated": len(prs),
                 "filesCreated": sum(1 for f in self.files.values() if f.get("op") == "create"),
                 "filesDeleted": sum(1 for f in self.files.values() if f.get("op") == "delete"),
-                **_signal_totals(evs),
+                **_signal_totals(all_evs),
                 "tasks": len(tasks),
                 "commits": _n("commit"),
                 "prsMerged": _n("pr_merge"),
@@ -2513,6 +3044,7 @@ def _read_claude_transcript(
     tool_events: dict[str, dict[str, Any]] = {}  # tool_use id -> event; hook errors link back to it
     edit_calls: dict[str, tuple[str, Any, dict[str, Any]]] = {}  # tool_use id -> (tool, input, event)
     edit_results: list[dict[str, Any]] = []  # the records carrying their results, for result_patches
+    mcp_routes: dict[str, str] = {}  # tool_use id -> every server segment of an MCP tool name
     ready_ts: float | None = None  # when the agent last had new input (user turn / tool result)
     last_text = ""  # last assistant text block; only its length feeds classify_outcome, never stored
     turn_commands: Counter[str] = Counter()
@@ -2630,13 +3162,14 @@ def _read_claude_transcript(
                         if not isinstance(x, dict) or x.get("type") != "tool_result":
                             continue
                         ready_ts = ts
+                        route = mcp_routes.pop(x.get("tool_use_id"), None)
                         ev = pending.pop(x.get("tool_use_id"), None)
                         if ev is None:
                             continue
                         body = x.get("content")
                         ev["err"] = bool(x.get("is_error"))
                         if ev["err"]:
-                            cls, code = classify_tool_error(_flat_text(body))
+                            cls, code = classify_tool_error(_flat_text(body), route or ev.get("server"))
                             ev["errClass"] = cls
                             if code is not None:
                                 ev["exitCode"] = code
@@ -2749,6 +3282,11 @@ def _read_claude_transcript(
                             edit_calls[c["id"]] = (ev["tool"], c.get("input"), ev)
                         if agent_id == "main" and ev["kind"] == "skill":
                             turn_skill_calls[c["id"]] = _skill_leaf(ev["skill"])
+                        name = str(c.get("name") or "")
+                        if name.startswith("mcp__"):
+                            # mcp__remote-devices__Claude_Browser__click: the
+                            # server that drives the browser is not the first.
+                            mcp_routes[c["id"]] = " ".join(name.split("__")[1:-1])
     for m in msgs.values():
         if not m["usage"]:
             continue
@@ -2845,43 +3383,43 @@ def build_claude_code(
         holds line hashes, which a short line can be guessed back from, so it is
         stored beside the map on this machine and never written into one.
     """
+    from agentplay._core.ingestion.coding_agent._sources.local.source import claude_code_subagent_files
+
     transcript = Path(transcript)
     b = MapBuilder(path_mode=path_mode, hmac_key=hmac_key, resolver=resolver)
     b.task_specs = tasks
     links: dict[str, str] = {}
     _read_claude_transcript(b, transcript, "main", links)
-    sub_dir = transcript.with_suffix("") / "subagents"
-    if sub_dir.is_dir():
-        for f in sorted(sub_dir.glob("agent-*.jsonl")):
-            raw_id = f.stem[len("agent-") :]
-            if raw_id.startswith("acompact-"):
-                # Auto-compaction snapshots re-record parent API messages, not an agent's
-                # work: a subagent would be fake and its llm events would double-count them.
-                # The compaction call itself stays billed on the parent.
-                continue
-            aid = links.get(raw_id) or ("sa-" + raw_id[:12])
-            sub_type, model = "general", ""
-            meta = f.with_suffix(".meta.json")
-            if meta.exists():
-                try:
-                    m = json.loads(meta.read_text(encoding="utf-8"))
-                    sub_type = str(m.get("agentType") or m.get("subagent_type") or sub_type)[:40]
-                    model = str(m.get("model") or "")[:60]
-                except (ValueError, OSError):
-                    pass
-            launch = next((e for e in b.events if e.get("child") == aid), None)
-            if launch is not None:
-                sub_type = launch.get("subagentType", sub_type)
-            b.agents.append(
-                {
-                    "id": aid,
-                    "parent": "main",
-                    "kind": "subagent",
-                    "subagentType": sub_type,
-                    **({"model": model} if model else {}),
-                }
-            )
-            _read_claude_transcript(b, f, aid, {})
+    for f in claude_code_subagent_files(transcript):
+        raw_id = f.stem[len("agent-") :]
+        if raw_id.startswith("acompact-"):
+            # Auto-compaction snapshots re-record parent API messages, not an agent's
+            # work: a subagent would be fake and its llm events would double-count them.
+            # The compaction call itself stays billed on the parent.
+            continue
+        aid = links.get(raw_id) or ("sa-" + raw_id[:12])
+        sub_type, model = "general", ""
+        meta = f.with_suffix(".meta.json")
+        if meta.exists():
+            try:
+                m = json.loads(meta.read_text(encoding="utf-8"))
+                sub_type = str(m.get("agentType") or m.get("subagent_type") or sub_type)[:40]
+                model = str(m.get("model") or "")[:60]
+            except (ValueError, OSError):
+                pass
+        launch = next((e for e in b.events if e.get("child") == aid), None)
+        if launch is not None:
+            sub_type = launch.get("subagentType", sub_type)
+        b.agents.append(
+            {
+                "id": aid,
+                "parent": "main",
+                "kind": "subagent",
+                "subagentType": sub_type,
+                **({"model": model} if model else {}),
+            }
+        )
+        _read_claude_transcript(b, f, aid, {})
     doc = b.finish(
         session={
             "id": f"local:claude-code:{transcript.stem}",
@@ -2940,12 +3478,22 @@ def build_map_from_spans(
     role: str | None = None,
     parent_session_id: str | None = None,
     started_at_hint: float | None = None,
+    subagents: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a map from the shared ``LocalSource`` span tree (Codex, Cursor, Kiro, …).
 
-    Turn spans become one ``llm`` event (turn-level tokens) plus a ``user`` event;
-    tool spans (children of turns) become tool events. Subagent traffic is not in
-    the span tree, so these maps have only the main agent.
+    Turn spans become ``llm`` events plus a ``user`` event; tool spans
+    (children of turns) become tool events. A Codex turn becomes one ``llm``
+    event per request in its ``llm.cost_events``, so each carries the context
+    that request was sent; every other agent keeps one ``llm`` event per turn
+    (turn-level tokens).
+
+    ``subagents`` are subagent span trees stored as their own sessions (Codex
+    Desktop writes one rollout per subagent): ``{"id", "parent", "spans",
+    "path"}`` dicts, each read into its own lane under ``parent`` (``"main"``
+    or another subagent's ``id``). A lane never emits ``user`` events, as for
+    Claude Code subagents. The parent's ``spawn_agent`` call whose output
+    names the subagent's ``path`` becomes that lane's launch event.
 
     ``started_at_hint`` (epoch seconds, typically the source file's own mtime) is
     the session's ``startedAt`` when no span carries a timestamp — a real gap seen
@@ -2958,44 +3506,140 @@ def build_map_from_spans(
     b = MapBuilder(path_mode=path_mode, hmac_key=hmac_key, resolver=resolver)
     b.task_specs = tasks
     spans = list(spans)
-    turn_ids = {s.span_id for s in spans if str(getattr(s, "name", "")).startswith("Turn ")}
     root = next((s for s in spans if getattr(s, "parent_id", None) is None), None)
     if root is not None:
         # Cursor stamps its model ("default", unresolved) on the session root only.
         b.default_model = str((getattr(root, "attributes", {}) or {}).get("llm.model_name") or "")[
             :60
         ]
+    per_request = agent_tool == "codex"
+    launches = _read_spans(b, spans, "main", per_request=per_request)
+    for sub in subagents or []:
+        # The same task name can be spawned twice: launches pair with
+        # subagents (oldest first) in order.
+        queue = launches.get(sub.get("path") or "")
+        launch = queue.pop(0) if queue else None
+        b.agents.append(
+            {
+                "id": sub["id"],
+                "parent": sub.get("parent") or "main",
+                "kind": "subagent",
+                "subagentType": (launch or {}).get("subagentType") or "general",
+            }
+        )
+        if launch is not None:
+            launch["child"] = sub["id"]
+        for path, evs in _read_spans(b, sub["spans"], sub["id"], per_request=per_request).items():
+            launches.setdefault(path, []).extend(evs)
+    doc = b.finish(
+        session={
+            "id": session_id,
+            "agentTool": agent_tool,
+            "cliVersion": cli_version,
+            "role": role,
+            "parentSessionId": parent_session_id,
+            "startedAt": _iso(started_at_hint) if started_at_hint else None,
+        }
+    )
+    for a in doc["agents"]:
+        launch = next((e for e in doc["events"] if e.get("child") == a["id"]), None)
+        if launch is not None:
+            a["launchSeq"] = launch["seq"]
+    return doc
+
+
+_TASK_NAME_RE = re.compile(r'"task_name"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _spawned_path(out: Any) -> str:
+    """The task path a Codex ``spawn_agent`` call returned (``{"task_name": ...}``).
+
+    Read by pattern, not ``json.loads``: the parser cuts ``output.value`` at
+    2,000 characters, which would leave a longer output unparseable."""
+    m = _TASK_NAME_RE.search(out) if isinstance(out, str) else None
+    if m is None:
+        return ""
+    try:
+        return str(json.loads(f'"{m.group(1)}"'))
+    except ValueError:
+        return m.group(1)
+
+
+def _read_spans(
+    b: MapBuilder, spans: list[Any], agent: str, *, per_request: bool
+) -> dict[str, list[dict[str, Any]]]:
+    """One span tree's events into ``agent``'s lane. Returns its subagent launch
+    events keyed by the task path each one spawned."""
+    launches: dict[str, list[dict[str, Any]]] = {}
+    turn_ids = {s.span_id for s in spans if str(getattr(s, "name", "")).startswith("Turn ")}
     for s in spans:
         attrs = getattr(s, "attributes", {}) or {}
         ts = _span_ts(getattr(s, "start_time", None))
+        if getattr(s, "parent_id", None) is None and s.span_id not in turn_ids:
+            for c in attrs.get("harness.compactions") or []:
+                if isinstance(c, dict):
+                    ev: dict[str, Any] = {"kind": "compaction", "agent": agent}
+                    if isinstance(c.get("pre_tokens"), int) and c["pre_tokens"] > 0:
+                        ev["preTokens"] = c["pre_tokens"]
+                    b.add(ev, _span_ts(c.get("timestamp")))
+            # One Esc aborts the main turn and every running subagent's turn, and
+            # a parent can stop a subagent itself (`interrupt_agent`, already a
+            # call on the main lane): only the main lane's aborts are the user's.
+            interruptions = attrs.get("harness.interruptions") if agent == "main" else None
+            for t in interruptions or []:
+                b.signal(
+                    agent=agent, source="orchestration", err_class="interrupted", ts=_span_ts(t)
+                )
+            continue
         if s.span_id in turn_ids:
             prompt = attrs.get("input.value")
-            if prompt:
+            if prompt and agent == "main":
                 b.add(
                     {
                         "kind": "user",
-                        "agent": "main",
+                        "agent": agent,
                         "chars": len(str(prompt)),
                         "images": 0,
                         "urls": len(_URL_RE.findall(str(prompt))),
                     },
                     ts,
                 )
+            events = attrs.get("llm.cost_events")
+            events = events if isinstance(events, list) else None
+            model = attrs.get("llm.model_name")
+            if per_request and events and all(isinstance(e, dict) for e in events):
+                for e in events:
+                    b.llm_event(
+                        agent=agent,
+                        model=e.get("model") or model,
+                        usage={
+                            "input_tokens": e.get("input_tokens") or 0,
+                            "cache_creation_input_tokens": (e.get("cache_write_5m_tokens") or 0)
+                            + (e.get("cache_write_1h_tokens") or 0),
+                            "cache_read_input_tokens": e.get("cache_read_tokens") or 0,
+                            "output_tokens": e.get("output_tokens") or 0,
+                        },
+                        ts=_span_ts(e.get("timestamp")) or ts,
+                        cost_events=[e],
+                    )
+                continue
             usage = {
                 "input_tokens": attrs.get("llm.token_count.input_fresh") or 0,
                 "cache_creation_input_tokens": attrs.get("llm.token_count.cache_write") or 0,
+                "cache_creation": {
+                    "ephemeral_1h_input_tokens": attrs.get("llm.token_count.cache_write_1h") or 0
+                },
                 "cache_read_input_tokens": attrs.get("llm.token_count.cache_read") or 0,
                 "output_tokens": attrs.get("llm.token_count.completion") or 0,
             }
             # One request per turn even when the parser has no usage (Cursor stamps zeros).
-            events = attrs.get("llm.cost_events")
             b.llm_event(
-                agent="main",
-                model=attrs.get("llm.model_name"),
+                agent=agent,
+                model=model,
                 usage=usage,
                 ts=ts,
                 aggregate=True,
-                cost_events=events if isinstance(events, list) else None,
+                cost_events=events,
             )
             continue
         if getattr(s, "parent_id", None) not in turn_ids:
@@ -3015,7 +3659,7 @@ def build_map_from_spans(
             tool=tool_name,
             inp=inp if isinstance(inp, dict) else {},
             cwd=attrs.get("cwd"),
-            agent="main",
+            agent=agent,
             ts=ts,
         )
         ev["err"] = getattr(s, "status_code", "") == "ERROR"
@@ -3023,21 +3667,24 @@ def build_map_from_spans(
         if ts is not None and end_ts is not None and end_ts >= ts:
             ev["dur"] = int((end_ts - ts) * 1000)
         out = attrs.get("output.value")
+        if ev["err"]:
+            exit_attr = attrs.get("process.exit_code")
+            if type(exit_attr) is int and exit_attr != 0:
+                # An edit tool's nonzero exit is a patch that did not apply.
+                cls, code = ("patch_failed", None) if tool_name == "Edit" else ("exit_code", exit_attr)
+            else:
+                cls, code = classify_tool_error(str(out or "")[:2000], ev.get("server"))
+            ev["errClass"] = cls
+            if code is not None:
+                ev["exitCode"] = code
         if out is not None:
             ev["outBytes"] = len(str(out))
+        if ev["kind"] == "subagent" and (path := _spawned_path(out)):
+            launches.setdefault(path, []).append(ev)
         b.resolve_outputs(
             ev, str(out or "")[:20_000], ev["err"], end_ts if end_ts is not None else ts
         )
-    return b.finish(
-        session={
-            "id": session_id,
-            "agentTool": agent_tool,
-            "cliVersion": cli_version,
-            "role": role,
-            "parentSessionId": parent_session_id,
-            "startedAt": _iso(started_at_hint) if started_at_hint else None,
-        }
-    )
+    return launches
 
 
 # ---------------------------------------------------------------- serialization

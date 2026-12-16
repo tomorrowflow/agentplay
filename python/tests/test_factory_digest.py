@@ -381,6 +381,19 @@ def test_a_check_claude_code_refused_without_running_it_is_not_a_failed_proof_ru
     assert (verify["runsAfterLastEdit"], verify["failedAfterLastEdit"], verify["lastVerifyFailed"]) == (1, 0, False)
 
 
+def test_a_command_that_needs_approval_counts_as_a_permission_stop(env):
+    st = env["build"]({_stem(1): (_wb(CARD_A), [
+        (_at(10, 1), "edit", 1), (_at(10, 2), "refuse cd x && pytest -q", 1),
+    ])})
+    doc = _digest(st, [_card(CARD_A, "A", [_attempt("a", "stopped", _at(10, 0), _at(10, 30))], published=_at(11, 0))])
+    card = _by_id(doc)[CARD_A]
+    attempt = card["attempts"][0]
+    assert card["totals"]["stops"]["permissionDenied"] == 1
+    assert attempt["metrics"]["stops"]["permissionDenied"] == 1
+    assert (attempt["stoppedOnDenial"], attempt["fidelity"]) == (True, "mismatch")
+    assert "stopped-on-permission" in card["flags"]
+
+
 # ---------------------------------------------------------------- fidelity
 def test_a_stopped_attempt_that_ends_on_permission_denials_is_a_mismatch(env):
     steps: list[Step] = [(_at(10, 1), "edit", 1), (_at(10, 2), "deny", 1), (_at(10, 3), "deny", 1)]

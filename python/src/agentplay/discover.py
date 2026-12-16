@@ -15,6 +15,9 @@ OpenCode           ``~/.local/share/opencode/opencode.db``                decode
 Kiro               ``~/.kiro/sessions``                                   decoded
 Gemini CLI         ``~/.gemini/tmp/*/chats/session-*.jsonl``              file
 Antigravity CLI    ``~/.gemini/antigravity-cli/brain/*`` step logs        file
+Command Code       ``~/.commandcode/projects/*/*.jsonl``                  file
+Goose              ``~/.local/share/goose/sessions/sessions.db``          decoded
+                   (Windows ``%APPDATA%/Block/goose/data``)
 =================  =====================================================  ===========
 
 "Decoded" agents keep sessions in a database; :mod:`agentplay.materialize`
@@ -45,7 +48,7 @@ from ._util import captured
 logger = logging.getLogger("agentplay.discover")
 
 AGENTS = ("claude-code", "codex", "cursor", "copilot", "copilot-vscode", "opencode", "kiro", "gemini-cli",
-          "antigravity-cli")
+          "antigravity-cli", "command-code", "goose")
 
 # Transcripts above this size are skipped rather than parsed (a 20k-event map cap
 # applies anyway; this keeps one pathological file from stalling a run).
@@ -76,6 +79,23 @@ def _opencode_data_dirs() -> list[Path]:
     return [base / "opencode"]
 
 
+def _goose_data_dirs() -> list[Path]:
+    """Goose's data dir: ``$GOOSE_PATH_ROOT/data`` when set, else the platform default.
+
+    Goose resolves it with ``etcetera``'s app strategy: XDG on Linux and macOS,
+    ``%APPDATA%/Block/goose/data`` on Windows.
+    """
+    root = os.environ.get("GOOSE_PATH_ROOT", "").strip()
+    if root and Path(root).is_absolute():
+        return [Path(root) / "data"]
+    if sys.platform == "win32":
+        appdata = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        return [appdata / "Block" / "goose" / "data"]
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return [base / "goose"]
+
+
 @dataclass(frozen=True)
 class Homes:
     """Resolved agent home directories (the raw agent stores, before decoding)."""
@@ -89,6 +109,8 @@ class Homes:
     kiro: list[Path]
     gemini_cli: list[Path]
     antigravity_cli: list[Path]
+    command_code: list[Path]
+    goose: list[Path]
 
     @classmethod
     def default(cls) -> Homes:
@@ -103,6 +125,8 @@ class Homes:
             kiro=_homes_from_env("AGENTPLAY_KIRO_HOMES", ["~/.kiro"]),
             gemini_cli=_homes_from_env("AGENTPLAY_GEMINI_HOMES", ["~/.gemini"]),
             antigravity_cli=_homes_from_env("AGENTPLAY_ANTIGRAVITY_HOMES", ["~/.gemini/antigravity-cli"]),
+            command_code=_homes_from_env("AGENTPLAY_COMMANDCODE_HOMES", ["~/.commandcode"]),
+            goose=_homes_from_env("AGENTPLAY_GOOSE_HOMES", _goose_data_dirs()),
         )
 
     def present(self) -> dict[str, list[Path]]:
@@ -118,6 +142,8 @@ class Homes:
             ("kiro", self.kiro),
             ("gemini-cli", self.gemini_cli),
             ("antigravity-cli", self.antigravity_cli),
+            ("command-code", self.command_code),
+            ("goose", self.goose),
         ):
             found = [p for p in paths if p.is_dir()]
             if found:
@@ -149,6 +175,11 @@ def materialize_all(homes: Homes, agents: set[str]) -> dict[str, int]:
             if h.is_dir():
                 jobs.append(("kiro", lambda h=h: materialize.find_kiro_candidates(
                     materialize.HomeSpec(kind=kinds.KIRO, path=h))))
+    if "goose" in agents:
+        for h in homes.goose:
+            if h.is_dir():
+                jobs.append(("goose", lambda h=h: materialize.find_goose_candidates(
+                    materialize.HomeSpec(kind=kinds.GOOSE, path=h))))
     if "cursor" in agents:
         for h in homes.cursor:
             if h.is_dir():
@@ -173,6 +204,8 @@ def _cache_dirs(agent: str) -> list[Path]:
         return [p for p in (root / "opencode").glob("*") if p.is_dir()]
     if agent == "kiro":
         return [p for p in (root / "kiro").glob("*") if p.is_dir()]
+    if agent == "goose":
+        return [p for p in (root / "goose").glob("*") if p.is_dir()]
     if agent == "cursor":
         return [p for p in (root / "cursor-store").glob("*") if p.is_dir()] + [
             p for p in (root / "cursor-composer").glob("*") if p.is_dir()
@@ -199,6 +232,8 @@ def local_source(homes: Homes, agents: set[str]) -> Any:
         copilot_vscode_homes=pick("copilot-vscode", homes.copilot_vscode),
         gemini_homes=pick("gemini-cli", homes.gemini_cli),
         antigravity_homes=pick("antigravity-cli", homes.antigravity_cli),
+        command_code_homes=pick("command-code", homes.command_code),
+        goose_homes=pick("goose", _cache_dirs("goose")),
     )
 
 
@@ -239,14 +274,14 @@ def candidates(source: Any, *, since: datetime | None = None) -> list[Candidate]
 
 def source_bytes(c: Candidate) -> int:
     """On-disk size of a session's transcript plus Claude Code subagent files."""
+    from ._core.ingestion.coding_agent._sources.local.source import claude_code_subagent_files
+
     total = 0
     with captured():
         p = Path(c.path)
         if p.is_file():
             total += p.stat().st_size
-            sub = p.with_suffix("") / "subagents"
-            if sub.is_dir():
-                total += sum(f.stat().st_size for f in sub.glob("agent-*.jsonl"))
+            total += sum(f.stat().st_size for f in claude_code_subagent_files(p))
     return total
 
 
@@ -276,9 +311,10 @@ def build_map(c: Candidate, source: Any, *, path_mode: str = "relative",
     spans = source.get_spans_by_session(c.session_id)
     if not spans:
         raise SkipSession("no_spans")
-    # A subagent stored as its own conversation (Antigravity CLI) carries its role and parent on the root span.
+    # A subagent stored as its own conversation (Antigravity CLI, Codex) carries its role and parent on the root span.
     root = next((s for s in spans if s.parent_id is None), None)
     root_attrs = root.attributes if root is not None else {}
+    subagents = _codex_subagents(c, source) if c.agent == "codex" else []
     return builder.build_map_from_spans(
         spans,
         session_id=c.session_id,
@@ -290,7 +326,55 @@ def build_map(c: Candidate, source: Any, *, path_mode: str = "relative",
         parent_session_id=root_attrs.get("harness.parent_session_id") or None,
         resolver=resolver,
         started_at_hint=c.mtime or None,
+        subagents=subagents,
     ), None
+
+
+def _codex_subagents(c: Candidate, source: Any) -> list[dict[str, Any]]:
+    """The subagent rollouts a Codex session spawned, as lanes for its map.
+
+    Codex Desktop writes each subagent as its own rollout; like a Claude Code
+    subagent, its work belongs inside the parent's map (the store leaves
+    subagent sessions out of every aggregate for that reason). A nested
+    subagent gets its own lane under ``main`` too: the viewer lays out
+    subagent lanes one level deep, as Claude Code writes them. Raises ``SkipSession``
+    when the family is too large to map, the same cap a single transcript has.
+    """
+    lanes: list[dict[str, Any]] = []
+    total = source_bytes(c)
+    pending = [(sid, 1) for sid in source.codex_subagents(c.session_id)]
+    seen = {c.session_id}
+    while pending:
+        sid, depth = pending.pop(0)
+        if sid in seen:
+            continue  # never read one rollout into two lanes
+        seen.add(sid)
+        ref = source._build_index().get(sid)  # noqa: SLF001 - the only session id -> path map
+        with captured():
+            total += ref.path.stat().st_size if ref is not None else 0
+        if total > MAX_SOURCE_BYTES:
+            raise SkipSession("too_large")
+        # A child that yields no lane (unreadable, or no spans) still spawned its
+        # own subagents: queue them first so their lanes are not lost with it.
+        if depth < _CODEX_SUBAGENT_DEPTH:
+            pending.extend((kid, depth + 1) for kid in source.codex_subagents(sid))
+        spans = source.get_spans_by_session(sid)
+        root = next((s for s in spans if s.parent_id is None), None)
+        if root is None:
+            continue
+        lanes.append(
+            {
+                "id": "sa-" + sid[-36:],
+                "parent": "main",
+                "spans": spans,
+                "path": root.attributes.get("harness.agent_path") or "",
+            }
+        )
+    return lanes
+
+
+# Matches the source's own cap on how deep it links Codex subagents.
+_CODEX_SUBAGENT_DEPTH = 4
 
 
 # --------------------------------------------------------------------- titles

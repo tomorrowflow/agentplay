@@ -51,7 +51,7 @@ FLAGS: tuple[Flag, ...] = (
 )
 _ATTEMPT_STATUSES = ("running", "succeeded", "failed", "blocked", "stopped")
 _MS = (int, float)  # Workboard timestamps are epoch milliseconds
-_DENIALS = ("permission_denied", "blocked")
+_DENIALS = ("permission_denied", "needs_approval", "blocked")
 
 
 class DigestError(Exception):
@@ -464,7 +464,7 @@ def metrics(events: list[dict[str, Any]]) -> Metrics:
             "lastVerifyFailed": bool(verifies[-1].get("err")) if verifies else None,
         },
         "stops": {
-            "permissionDenied": by_class.get("permission_denied", 0),
+            "permissionDenied": by_class.get("permission_denied", 0) + by_class.get("needs_approval", 0),
             "blocked": by_class.get("blocked", 0),
         },
         "skills": dict(sorted(skills.items())),

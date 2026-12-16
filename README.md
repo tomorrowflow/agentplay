@@ -9,10 +9,10 @@
   <a href="https://github.com/Entelligence-AI/agentplay/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/Entelligence-AI/agentplay?style=social"></a>
 </p>
 
-**See what your coding agent actually did. Replay every session as a map and a timeline: what it read, what it edited, what failed, and what it shipped. Local, open source, works across Claude Code, Codex, Cursor, Copilot, OpenCode, Kiro, Gemini CLI and Antigravity CLI.**
+**See what your coding agent actually did. Replay every session as a map and a timeline: what it read, what it edited, what failed, and what it shipped. Local, open source, works across Claude Code, Codex, Cursor, Copilot, OpenCode, Kiro, Gemini CLI, Antigravity CLI, Command Code and Goose.**
 
 ```bash
-uvx agentplay
+uvx agentplay@latest
 ```
 
 That one command finds the agent sessions already on your machine, builds a redacted replay of each one, and opens a local viewer. No account and no API key are required, and your session data never leaves your machine. agentplay makes no network call on its own; `agentplay review`, which you run yourself, can read your PR's review comments from GitHub (see [Privacy](#privacy)).
@@ -32,6 +32,7 @@ If agentplay shows you something about your agent you didn't know, a ⭐ helps o
 - [Using the viewer](#using-the-viewer)
 - [Review loop](#review-loop)
 - [Run as a service (Docker)](#run-as-a-service-docker)
+- [Replay a Claude Code session and spot a retry loop](#replay-a-claude-code-session-and-spot-a-retry-loop)
 - [Supported agents](#supported-agents)
 - [Privacy](#privacy)
 - [Command reference](#command-reference)
@@ -59,7 +60,7 @@ agentplay makes that data readable. Every session becomes a map of everything it
 You need Python 3.11 or newer. agentplay has **no runtime dependencies** beyond the standard library.
 
 ```bash
-uvx agentplay                 # run without installing (uv: https://docs.astral.sh/uv/)
+uvx agentplay@latest          # run the newest release without installing (uv: https://docs.astral.sh/uv/)
 pipx run agentplay            # same, with pipx
 pip install agentplay         # or install it into an environment
 ```
@@ -162,12 +163,27 @@ Then open `https://<AGENTPLAY_PUBLIC_HOST>:8443/`. The port is published on `127
 
 OpenClaw factory cards run in worktrees named `wb-<cardId>`, so `/card/<cardId>` redirects to the newest session of that card (404 until a scan has picked it up). Link to it from the card.
 
+## Replay a Claude Code session and spot a retry loop
+
+With [uv](https://docs.astral.sh/uv/) installed, run `uvx agentplay@latest` on the machine where you used Claude Code. Pick a session in the local viewer. agentplay reads the JSONL logs under `~/.claude/projects/`. The same viewer can replay Codex CLI rollouts under `~/.codex/sessions/`.
+
+To try a short example, download the [synthetic session map](docs/examples/retry-loop.json), choose **Open map file** in the viewer and select the JSON file. Click **Jump to start** and open the **Event** tab.
+
+| Press | What to look for in the example |
+| --- | --- |
+| `X` | At 3 seconds, `pnpm vitest` exits with code 1. |
+| `R` | At 9 seconds, attempt 2 fails again. There was no file edit between attempts. |
+| `E` | At 21 seconds, the agent edits `total.ts`. |
+| `R` | At 27 seconds, attempt 3 finishes without a recorded error. |
+
+In your own sessions, compare the file edits between attempts. A retry after an edit gives you a change to investigate. Check the original test output locally to confirm what passed.
+
 ## Supported agents
 
 | Agent | Reads from (defaults) | Subagent lanes | Tokens | Notes |
 |---|---|---|---|---|
-| **Claude Code** | `~/.claude/projects/**/*.jsonl` and `…/subagents/agent-*.jsonl` | yes | per request | Highest fidelity: read straight from the JSONL, including hooks, compactions, stop reasons and latency |
-| **Codex** (CLI, IDE) | `~/.codex/sessions/**/*.jsonl` | main lane only | per turn | |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` and `…/subagents/**/agent-*.jsonl` | yes | per request | Highest fidelity: read straight from the JSONL, including hooks, compactions, stop reasons and latency |
+| **Codex** (CLI, IDE, Desktop) | `~/.codex/sessions/**/*.jsonl` | yes | per request | Desktop subagent rollouts are folded into their parent session; compactions and interrupts are read |
 | **Cursor** (agent CLI and IDE composer) | `~/.cursor` agent transcripts, `~/.cursor/chats/*/*/store.db`, IDE `state.vscdb` | main lane only | not recorded, see limitations | SQLite stores are copied and decoded locally, read-only |
 | **GitHub Copilot CLI** | `~/.copilot/session-state/**` | main lane only | per turn | |
 | **GitHub Copilot in VS Code** | VS Code `User/workspaceStorage/*/chatSessions` | main lane only | per turn, where recorded | Code, Code Insiders, VSCodium |
@@ -175,6 +191,8 @@ OpenClaw factory cards run in worktrees named `wb-<cardId>`, so `/card/<cardId>`
 | **Kiro** | `~/.kiro/sessions/*/*` | main lane only | per turn, where recorded | Sub-executions merged into the session |
 | **Gemini CLI** | `~/.gemini/tmp/*/chats/session-*.jsonl` | main lane only | per turn | The project folder is read from the CLI's `.project_root` file |
 | **Antigravity CLI** (`agy`) | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl` | main lane only | per turn | Project folder and subagent links from `conversation_summaries.db`, copied and read locally, read-only. Subagents are listed as separate subagent sessions. Model not recorded yet |
+| **Command Code** | `~/.commandcode/projects/*/*.jsonl` | main lane only | per request | Tool failures are read from the result text, which carries no error flag |
+| **Goose** | `~/.local/share/goose/sessions/sessions.db` (Windows: `%APPDATA%\Block\goose\data\sessions\sessions.db`) | main lane only | per request | SQLite, copied and decoded locally, read-only. Subagent and hidden sessions are skipped |
 
 "Main lane only" means the session's own tool calls are all there, but subagent work is not split out into separate lanes on the map.
 
@@ -224,6 +242,7 @@ The full contract, and the tests that enforce it, are described in [docs/format.
 agentplay [view]      build maps and open the viewer (default command)
 agentplay build       build maps for new or changed sessions
 agentplay list        list built sessions
+agentplay stats       cost, time and errors per agent over a window
 agentplay export      write one session's map to a .json or .json.gz file
 agentplay import      add map files (a teammate's, another machine's) to your local store
 agentplay review      trace a PR's review comments to the session edits that wrote the lines
@@ -232,19 +251,36 @@ agentplay factory-review  trace OpenClaw factory cards' review findings to the s
 agentplay agents      show which agents were found on this machine
 ```
 
+`stats` adds up the sessions `list` would show, one row per agent:
+
+```
+$ agentplay stats --since 7d
+             sessions    cost   time  calls  errors
+claude-code        41  $38.20  11.4h  3,912     118
+codex              12   $6.75   3.1h    804      22
+cursor              5     n/a   0.9h    211       4
+total              58  $44.95  15.4h  4,927     144
+Costs are estimates from public list prices. "n/a" is an agent that records no usable cost.
+```
+
+<sub>Illustrative counts.</sub>
+
+It reads only the local index, so it needs no map files and makes no network call. `n/a` is an agent with no priced session, which is every Cursor one (see [Known limitations](#known-limitations)); `--json` reports it as `null`.
+
 | Flag | On | Meaning |
 |---|---|---|
-| `--since 30d` | build, view | only sessions changed in the window (`12h`, `2w`, `2026-09-01`) |
-| `--agents claude-code,codex` | build, view | limit to these agents |
+| `--since 30d` | build, view, list, stats | only sessions changed in the window (`12h`, `2w`, `2026-09-01`); list and stats use the stored transcript modification time, or the start time when that time is unavailable |
+| `--agents claude-code,codex` | build, view, list, stats | limit to these agents |
 | `--rebuild` | build, view | rebuild even unchanged sessions |
 | `--path-mode dirs_only` | build, view | see [Privacy](#privacy) |
-| `--limit N` | build, view, list | newest N sessions |
+| `--limit N` | build, view, list | newest N sessions (for list: after `--sort`) |
+| `--sort cost` | list | order before `--limit`: `recent` (default), `cost`, `duration`, `calls`, `errors` |
 | `--no-titles` | build, view | don't keep local titles, and clear any already stored |
 | `--port 7317`, `--no-open`, `--no-build` | view | server options |
 | `--host 0.0.0.0` | view | listen on another interface; fails instead of moving when the port is busy |
 | `--allow-host NAME` | view | trust requests with this `Host` from any peer (repeatable); see [Privacy](#privacy) |
 | `--rescan 600` | view | scan for new sessions again every N seconds (default `0`: once at start) |
-| `--json` | build, list, review, factory-digest, factory-review | machine-readable output |
+| `--json` | build, list, stats, review, factory-digest, factory-review | machine-readable output |
 | `--pr acme/api#142` | review | the pull request |
 | `--session <id>` | review | a session to attribute to (repeatable; default: sessions whose map lists the PR) |
 | `--repo-path <dir>` | review, factory-review | a local git checkout of the PR's repository (default `.`) |
@@ -333,6 +369,8 @@ All configuration is through environment variables. The examples in this README 
 | `AGENTPLAY_KIRO_HOMES` | `~/.kiro` | Kiro homes |
 | `AGENTPLAY_GEMINI_HOMES` | `~/.gemini` | Gemini CLI homes |
 | `AGENTPLAY_ANTIGRAVITY_HOMES` | `~/.gemini/antigravity-cli` | Antigravity CLI homes |
+| `AGENTPLAY_COMMANDCODE_HOMES` | `~/.commandcode` | Command Code homes |
+| `AGENTPLAY_GOOSE_HOMES` | `$XDG_DATA_HOME/goose` (Windows `%APPDATA%\Block\goose\data`) | Goose data dirs (each holds `sessions/sessions.db`) |
 | `AGENTPLAY_REPO_ROOTS` | unset | comma-separated `<glob>=<owner/repo>` entries that map paths to a repo with no `.git` lookup, for worktrees deleted before the map is built: `/home/you/worktrees/wb-*=acme/app`. `*` matches within one path segment |
 | `AGENTPLAY_HMAC_KEY` | unset | key for `--path-mode hashed` |
 | `AGENTPLAY_DEV_ORIGINS` | unset | comma-separated extra origins the local server trusts, for the viewer's dev server: `http://localhost:5173` |

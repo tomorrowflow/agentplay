@@ -228,6 +228,61 @@ def test_acompact_snapshot_is_not_a_subagent_lane(transcript):
     assert doc["totals"]["tokens"] == before["totals"]["tokens"]
 
 
+def test_workflow_subagent_gets_a_lane_without_leaking_text(transcript):
+    before = sm.build_claude_code_map(transcript)
+    cwd = json.loads(transcript.read_text().splitlines()[0])["cwd"]
+    run = transcript.with_suffix("") / "subagents" / "workflows" / "wf_0a1b2c3d-4e5"
+    run.mkdir(parents=True)
+    (run / "agent-a0f1e2d3c4b5a6978.meta.json").write_text(
+        json.dumps(
+            {"agentType": "workflow-subagent", "description": "SECRET-WF-DESC", "workflowPhase": "SECRET-WF-PHASE"}
+        )
+    )
+    (run / "agent-a0f1e2d3c4b5a6978.jsonl").write_text(
+        _line(
+            type="user",
+            timestamp="2026-09-10T01:00:05Z",
+            cwd=cwd,
+            isSidechain=True,
+            message={"role": "user", "content": "SECRET-WF-PROMPT"},
+        )
+        + _line(
+            type="assistant",
+            timestamp="2026-09-10T01:00:06Z",
+            cwd=cwd,
+            isSidechain=True,
+            message={
+                "id": "w1",
+                "model": "claude-sonnet-5",
+                "usage": {"input_tokens": 11, "output_tokens": 4},
+                "content": [
+                    {"type": "tool_use", "id": "wt1", "name": "Bash", "input": {"command": "pytest -q SECRET-WF-ARG"}}
+                ],
+            },
+        )
+        + _line(
+            type="user",
+            timestamp="2026-09-10T01:00:07Z",
+            cwd=cwd,
+            isSidechain=True,
+            message={
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "wt1", "content": "SECRET-WF-OUTPUT"}],
+            },
+        )
+    )
+    doc = sm.build_claude_code_map(transcript)
+    (lane,) = [a for a in doc["agents"] if a.get("subagentType") == "workflow-subagent"]
+    assert (lane["parent"], lane["kind"]) == ("main", "subagent")
+    assert [e.get("tool") for e in doc["events"] if e["agent"] == lane["id"] and e["kind"] != "llm"] == ["Bash"]
+    assert doc["totals"]["subagents"] == before["totals"]["subagents"] + 1
+    assert doc["totals"]["requests"] == before["totals"]["requests"] + 1
+    assert doc["totals"]["tokens"] == before["totals"]["tokens"] + 15
+    raw = json.dumps(doc)
+    for secret in ("SECRET-WF-DESC", "SECRET-WF-PHASE", "SECRET-WF-PROMPT", "SECRET-WF-ARG", "SECRET-WF-OUTPUT"):
+        assert secret not in raw
+
+
 def test_builder_never_leaks_free_text(transcript):
     doc = sm.build_claude_code_map(transcript)
     # Session facts and search postings are held to the same contract as the map.
@@ -554,14 +609,111 @@ def test_tool_without_result_is_flagged(tmp_path):
         ("Command timed out", "timeout", None),
         ("claude-opus-5 is temporarily unavailable", "model_unavailable", None),
         ("weird", "other", None),
-        ("This Bash command contains multiple operations. The following part requires approval: git add", "permission_denied", None),
-        ("This command changes directory before running a version-control command and needs approval", "permission_denied", None),
-        ("This command can't be checked before it runs", "permission_denied", None),
-        ("A variable in this command can't be checked before it runs", "permission_denied", None),
+        # Codex exec output: exit line comes after the header lines.
+        ("Chunk ID: ab12\nWall time: 0.4 seconds\nProcess exited with code 1\nOutput:\nboom", "exit_code", 1),
+        ("Process exited with code 0\nOutput:\nnot found", "not_found", None),
+        # Gemini CLI and Command Code exit lines.
+        ("Output: FAIL src/timeout.test.ts\nExit Code: 1", "exit_code", 1),
+        ("Exit code: 127\nsh: pnpm: command not found", "exit_code", 127),
+        ("Process exited with code -1", "exit_code", -1),
+        # JSON exit codes are read by the parser, not from text.
+        ('{"output": "x", "metadata": {"exit_code": 2}}', "other", None),
+        ("apply_patch verification failed: Failed to find expected lines", "patch_failed", None),
+        # Claude Code approval prompts and auto-mode denials.
+        ("This Bash command contains multiple operations. The following part requires approval: rm x", "needs_approval", None),
+        ("A variable in this command can't be checked before it runs", "needs_approval", None),
+        ("Commands that change directories and perform write operations require explicit approval to ensure paths are evaluated correctly.", "needs_approval", None),
+        ("Commands that change directories and write via output redirection require explicit approval to ensure paths are evaluated correctly.", "needs_approval", None),
+        ("The banner says large transfers require explicit approval", "other", None),
+        # Generic approval wording from a tool's own output is not Claude Code's refusal.
+        ("Error: deploys to prod require explicit approval from an admin", "other", None),
+        ("Permission for this action was denied by the Claude Code auto mode classifier.", "needs_approval", None),
+        ("Contains brace with quote character (expansion obfuscation)", "needs_approval", None),
+        ("Claude requested permissions to write to /tmp/x.py, but you haven't granted it yet.", "permission_denied", None),
+        ("Tool permission request aborted", "interrupted", None),
+        ("Output redirection to 'x.log' needs approval.", "needs_approval", None),
+        ("Permission to use Bash with command rm -rf x has been denied.", "permission_denied", None),
+        ("The user doesn't want to take this action right now. STOP what you are doing", "permission_denied", None),
+        ("cd /etc was blocked. For security, Claude Code may only change directories", "needs_approval", None),
+        ("Permission for this command was denied by a built-in Claude Code safety check (the prompt timed out)", "needs_approval", None),
+        # Ordinary text that only looks like a class.
+        ("Merge blocked: pull request requires approval from code owners", "other", None),
+        ("HTTP 405 Method Not Allowed", "other", None),
+        ("Pull request needs approval.", "other", None),
+        ("<tool_use_error>Blocked: sleep 150 followed by: curl x. To wait, use run_in_background: true.</tool_use_error>", "needs_approval", None),
+        ("PreToolUse:Bash hook error: [guard.sh]: Blocked: no prod db", "blocked", None),
+        ("PreToolUse:Bash hook error: [g]: Blocked: this command requires approval from ops", "blocked", None),
+        ("The server-side auto mode classifier reviewed it and declined.", "needs_approval", None),
+        ("<tool_use_error>Error: No such tool available: mcp__x__y</tool_use_error>", "not_found", None),
+        ("sed command requires approval (contains potentially dangerous operations)", "needs_approval", None),
+        # A huge number is not an exit code (and must not crash int()).
+        ("Process exited with code " + "9" * 5000, "other", None),
+        ("Exit code 3221225477\nSegmentation fault", "exit_code", 3221225477),
+        ('{"error": "Not Found"}', "not_found", None),
+        ("<error>Command was aborted before completion</error>", "interrupted", None),
+        # A grep quoting an exit code is not an exit code.
+        ("""This command requires approval: grep '"exit_code": 1' log""", "needs_approval", None),
+        # Fork (FAC-60): Claude Code refusals that never ran the command.
+        ("This command changes directory before running a version-control command and needs approval", "needs_approval", None),
+        ("This command can't be checked before it runs", "needs_approval", None),
     ],
 )
 def test_classify_tool_error(text, cls, code):
     assert sm.classify_tool_error(text) == (cls, code)
+
+
+@pytest.mark.parametrize(
+    ("server", "text", "cls"),
+    [
+        ("claude-in-chrome", 'The accessibility tree does not contain a "Start button".', "browser"),
+        ("Claude_Browser", "Failed to navigate: Navigation rejected.", "browser"),
+        ("playwright", "Element not found", "browser"),
+        ("claude-in-chrome", "Request timed out", "browser"),
+        # Claude Code's own wrapper still wins on a browser tool.
+        ("claude-in-chrome", "The user doesn't want to proceed", "permission_denied"),
+        ("claude-in-chrome", "InputValidationError: url is required", "validation"),
+        ("claude-in-chrome", "PreToolUse:navigate hook error: [guard.sh]: Blocked: no external sites", "blocked"),
+        # Page text the model wrote is not a refusal, whatever words it uses.
+        ("claude-in-chrome", "The Submit button is blocked by a cookie consent overlay.", "browser"),
+        ("claude-in-chrome", "Pasting is not allowed in this field.", "browser"),
+        ("claude-in-chrome", "The form shows invalid input on the email field.", "browser"),
+        ("claude-in-chrome", "Transfers over $500 require explicit approval.", "browser"),
+        ("claude-in-chrome", "Element 'Approve' needs approval.", "browser"),
+        # Claude Code's own auto-mode refusal still wins on a browser tool.
+        ("claude-in-chrome", "Permission for this action was denied by the Claude Code auto mode classifier.",
+         "needs_approval"),
+        ("remote-devices Claude_Browser", "Element missing", "browser"),
+        ("claude-in-chrome", "The following part requires approval: rm -rf x", "needs_approval"),
+        ("playwright", "A variable in this command can't be checked before it runs", "needs_approval"),
+        # The extension's own site-permission refusal is a denial, not a page failure.
+        ("claude-in-chrome", "Permission denied for this action on this domain", "permission_denied"),
+        ("claude-in-chrome", "Permission denied for reading page content on this domain", "permission_denied"),
+        ("claude-in-chrome", "Permission denied for reading pages on this domain", "permission_denied"),
+        ("browserbasehq", "Element missing", "browser"),
+        ("chromium-mcp", "Element missing", "browser"),
+        ("selenium", "Element missing", "browser"),
+        ("playwright.local", "Element missing", "browser"),
+        ("chromadb", "weird", "other"),
+        # The same words inside page text the model wrote are not the extension's refusal.
+        ("playwright", "The page says: Permission denied for users on this domain", "browser"),
+        ("claude-in-chrome", "The page says: Permission denied, please log in.", "browser"),
+        ("browsermcp", "Element missing", "browser"),
+        ("mcp-server-browserbase", "Element missing", "browser"),
+        ("browserless", "Element missing", "browser"),
+        ("hyperbrowser", "Element missing", "browser"),
+        ("stagehand", "Element missing", "browser"),
+        ("chrome-devtools", "Element missing", "browser"),
+        # Not browser servers, though a tool name might say "browser" or "preview".
+        (None, "Failed to navigate: Navigation rejected.", "other"),
+        ("vercel", "Project not found", "not_found"),
+        ("filesystem", "weird", "other"),
+        ("filebrowser", "weird", "other"),
+        ("browserstack", "weird", "other"),
+        ("github", "GitHub API error: 404 Not Found", "not_found"),
+    ],
+)
+def test_classify_tool_error_browser_tools(server, text, cls):
+    assert sm.classify_tool_error(text, server)[0] == cls
 
 
 # ---------------------------------------------------------------- misc detection
@@ -744,6 +896,71 @@ def test_derived_delays_respect_max_events(monkeypatch):
     assert all(e["kind"] != "delay" or isinstance(e.get("ref"), int) for e in doc["events"])
 
 
+def test_event_cap_keeps_the_first_events_and_whole_session_totals(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 9, 10, 1, 0, tzinfo=UTC)
+    usage = {
+        "input_tokens": 10,
+        "cache_creation_input_tokens": 100,
+        "cache_read_input_tokens": 1000,
+        "output_tokens": 50,
+    }
+    requests, calls_each = 210, 100
+    lines = []
+    for m in range(requests):
+        ids = [f"t{m}-{i}" for i in range(calls_each)]
+        last = m == requests - 1
+        lines.append(
+            _line(
+                type="assistant",
+                timestamp=(t0 + timedelta(seconds=2 * m)).isoformat(),
+                message={
+                    "id": f"m{m}",
+                    "model": "claude-sonnet-5",
+                    "usage": usage,
+                    "content": [
+                        {"type": "tool_use", "id": i, "name": "Bash", "input": {"command": "true"}}
+                        for i in ids
+                    ],
+                },
+            )
+        )
+        lines.append(
+            _line(
+                type="user",
+                timestamp=(t0 + timedelta(seconds=2 * m + 1)).isoformat(),
+                message={
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": i, "content": "x", "is_error": last}
+                        for i in ids
+                    ],
+                },
+            )
+        )
+    path = tmp_path / "big.jsonl"
+    path.write_text("".join(lines))
+
+    doc = sm.build_claude_code_map(path)
+
+    one = sm.estimate_cost_usd("claude-sonnet-5", 10, 100, 1000, 50)
+    t = doc["totals"]
+    assert t["calls"] == requests * calls_each > sm.MAX_EVENTS
+    assert t["requests"] == requests
+    assert t["errors"] == calls_each
+    assert t["tokens"] == requests * 1160
+    assert t["outputTokens"] == requests * 50
+    assert t["costUsd"] == pytest.approx(requests * one, abs=1e-3) and t["costUsd"] > 0
+    assert doc["session"]["models"] == ["claude-sonnet-5"]
+    assert doc["session"]["durationMs"] == 2 * (requests - 1) * 1000
+    assert doc["session"]["truncated"] is True
+    evs = doc["events"]
+    assert len(evs) == sm.MAX_EVENTS
+    assert {e["kind"] for e in evs} >= {"llm", "exec"}
+    assert evs[-1]["t"] < doc["session"]["durationMs"]
+
+
 def _span(span_id, name, start, end=None, parent=None, **attrs):
     return SimpleNamespace(
         span_id=span_id,
@@ -841,6 +1058,83 @@ def test_a_turn_aggregate_is_not_billed_at_the_long_context_tier():
     # One genuinely long request inside the turn still gets the tier.
     events.append({"model": "gpt-6-luna", "input_tokens": 300_000, "output_tokens": 0})
     assert sm._cost_from_events("gpt-6-luna", events) == pytest.approx(0.04 + 0.06)
+
+
+def test_one_hour_cache_writes_are_priced_at_twice_input():
+    # claude-opus-5-5: $4 in / $20 out / $0.20 read / $5 5m write / $8 1h write per 1M.
+    assert sm.estimate_cost_usd(
+        "claude-opus-5-5", 0, 0, 0, 0, cache_write_1h=1_000_000
+    ) == pytest.approx(8.0)
+    # The span path keeps the 5m/1h split instead of summing it at the 5m rate.
+    events = [
+        {
+            "model": "claude-opus-5-5",
+            "input_tokens": 0,
+            "cache_write_5m_tokens": 1_000_000,
+            "cache_write_1h_tokens": 1_000_000,
+            "output_tokens": 0,
+        }
+    ]
+    assert sm._cost_from_events("claude-opus-5-5", events) == pytest.approx(5.0 + 8.0)
+
+
+def test_claude_code_cost_reads_the_nested_cache_ttl_split(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 9, 10, 1, 0, tzinfo=UTC)
+    base = {
+        "input_tokens": 1_000,
+        "cache_creation_input_tokens": 100_000,
+        "cache_read_input_tokens": 1_000_000,
+        "output_tokens": 10_000,
+    }
+    usages = [
+        # Only 1h writes, the shape current Claude Code transcripts carry.
+        {**base, "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100_000}},
+        # A 5m/1h mix.
+        {**base, "cache_creation": {"ephemeral_5m_input_tokens": 40_000, "ephemeral_1h_input_tokens": 60_000}},
+        # No split (older transcripts): every write stays at the 5m rate.
+        base,
+    ]
+    path = tmp_path / "ttl.jsonl"
+    path.write_text(
+        "".join(
+            _line(
+                type="assistant",
+                timestamp=(t0 + timedelta(seconds=m)).isoformat(),
+                message={"id": f"m{m}", "model": "claude-opus-5-5", "usage": u, "content": []},
+            )
+            for m, u in enumerate(usages)
+        )
+    )
+
+    doc = sm.build_claude_code_map(path)
+
+    # fresh 1K*$4 + read 1M*$0.20 + out 10K*$20, per 1M, in every request.
+    rest = 0.004 + 0.2 + 0.2
+    costs = [e["cost"] for e in doc["events"] if e["kind"] == "llm"]
+    assert costs == pytest.approx([rest + 0.8, rest + 0.2 + 0.48, rest + 0.5])
+    assert doc["totals"]["costUsd"] == pytest.approx(sum(costs), abs=1e-3)
+
+
+def test_spans_turn_aggregate_prices_its_one_hour_writes():
+    from datetime import UTC, datetime
+
+    spans = [
+        _span(
+            "t1",
+            "Turn 1",
+            datetime(2026, 9, 10, 1, 0, tzinfo=UTC),
+            **{
+                "llm.model_name": "claude-opus-5-5",
+                "llm.token_count.cache_write": 1_000_000,
+                "llm.token_count.cache_write_1h": 1_000_000,
+            },
+        ),
+    ]
+    doc = sm.build_map_from_spans(spans, session_id="local:claude_code:x", agent_tool="claude_code")
+    llm = next(e for e in doc["events"] if e["kind"] == "llm")
+    assert llm["cost"] == pytest.approx(8.0)
 
 
 
@@ -1000,3 +1294,293 @@ def test_skill_events_count_typed_loads_once_and_keep_model_calls_as_is(tmp_path
         ("missing", None, True),
         ("mattpocock-skills:grill-me", True, False),
     ]
+
+
+def test_claude_transcript_errors_get_classes_from_mcp_server_and_text(tmp_path):
+    ts = lambda s: f"2026-09-10T01:00:{s:02d}Z"  # noqa: E731
+    calls = [
+        ("c1", "mcp__claude-in-chrome__find", {"query": "Start"}, 'The accessibility tree does not contain "Start".'),
+        ("c2", "mcp__vercel__get_preview_url", {}, "Project not found"),
+        ("c3", "Bash", {"command": "python - <<'PY'"}, "A variable in this command can't be checked before it runs"),
+        ("c4", "Bash", {"command": "rm -rf x"}, "Permission to use Bash with command rm -rf x has been denied."),
+        ("c5", "mcp__remote-devices__Claude_Browser__click", {}, "Element missing"),
+        ("c6", "Bash", {"command": "echo $X"}, "A variable in this command can't be checked before it runs"),
+    ]
+    rows = [{"type": "user", "timestamp": ts(0), "message": {"role": "user", "content": "go"}}]
+    for n, (cid, name, inp, err) in enumerate(calls):
+        rows.append({
+            "type": "assistant",
+            "timestamp": ts(2 * n + 1),
+            "message": {
+                "id": f"m{n}",
+                "model": "claude-sonnet-5",
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+                "content": [{"type": "tool_use", "id": cid, "name": name, "input": inp}],
+            },
+        })
+        rows.append({
+            "type": "user",
+            "timestamp": ts(2 * n + 2),
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": cid, "content": err, "is_error": True}],
+            },
+        })
+    path = tmp_path / "p" / "s.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    doc = sm.build_claude_code_map(path)
+    got = [e["errClass"] for e in doc["events"] if e.get("err") and e.get("kind") != "error"]
+    assert got == ["browser", "not_found", "needs_approval", "permission_denied", "browser", "needs_approval"]
+
+
+def test_approval_refusal_near_the_end_is_not_a_blocked_outcome():
+    # Claude Code asks before running; agents usually rewrite the command and go on.
+    evs = [{"kind": "exec", "seq": 0, "err": True, "errClass": "needs_approval"},
+           {"kind": "exec", "seq": 1, "err": False}]
+    assert sm.classify_outcome(evs, "") != "blocked"
+    assert sm.classify_outcome([{**evs[0], "errClass": "permission_denied"}, evs[1]], "") == "blocked"
+
+
+# ---------------------------------------------------------------- shell file ops (F2)
+# A shell command's file changes are read the way the shell reads it: heredoc bodies
+# are content, quoted text is one argument, pipes and redirects are operators. Each
+# case below once produced fake "edited"/"deleted" files in real sessions.
+@pytest.mark.parametrize(
+    "cmd, expected",
+    [
+        # pipes and redirects are not file names
+        ("rm -f old.log 2>&1 | tail -5", {"old.log": "delete"}),
+        ("mv a.txt b.txt 2>&1 | tail -3", {"a.txt": "rename-from", "b.txt": "rename-to"}),
+        ("cp src.txt dst.txt | cat", {"dst.txt": "create"}),
+        ("touch a.txt 2>/dev/null", {"a.txt": "create"}),
+        ("rm -f a.txt > /dev/null", {"a.txt": "delete"}),
+        ("rm -rf .next 2>&1 | tail -1; ls | grep next", {".next": "delete"}),
+        ("cp src/x.ts /dev/null", {}),
+        # quoted text is one argument, not commands
+        ('git commit -m "fix login; rm old banner"', {}),
+        ('echo "use a > b to redirect"', {}),
+        ('python3 -c "print(1 if x > limit else 0)"', {}),
+        ("""node -e "const ev = 1; console.log(Math.floor(ev))" > out.txt""", {"out.txt": "create"}),
+        # commands run on another machine or in a container change nothing here
+        ("ssh prod 'cd /app && rm -rf cache'", {}),
+        ('docker exec web sh -c "cd /app; rm -rf node_modules"', {}),
+        ('gcloud compute ssh vm --command "cd /srv; rm -f app.log 2>&1 | tail -3"', {}),
+        ("ssh vm 'cat /tmp/x' 2>&1 | tail -3 > local.json", {"local.json": "create"}),
+        # a local `bash -c` script does run here
+        ('bash -c "rm -f gone.txt"', {"gone.txt": "delete"}),
+        # heredoc bodies are file content, not commands
+        ("cat > clean.sh <<'EOF'\nrm -rf logs cache\nEOF", {"clean.sh": "create"}),
+        ("cat > t.js <<'EOF'\nif (a >b) { x() }\nconsole.log(y)\nEOF", {"t.js": "create"}),
+        (
+            "cat >> t.py <<'EOF'\ndef f() -> None:\n    pass\nEOF\nrm -f stale.py",
+            {"t.py": "modify", "stale.py": "delete"},
+        ),
+        ("python3 - <<'EOF' > out.json\nprint({'a': 1 > 0})\nEOF", {"out.json": "create"}),
+        ("cat <<-EOF > x.txt\n\trm y\n\tEOF\ntouch z", {"x.txt": "create", "z": "create"}),
+        # `"$( … )"` is shell again: a heredoc in a commit or PR body is still content
+        ("git commit -m \"$(cat <<'EOF'\nTreat \"<\" and \">\" as operators\nEOF\n)\"", {}),
+        ("gh pr create --body \"$(cat <<'EOF'\n- Stop recording \"2>&1\" as a file\nEOF\n)\"", {}),
+        ("git commit -m \"$(cat <<'EOF'\nHandle \"x > y\"\nEOF\n)\" && rm old.txt", {"old.txt": "delete"}),
+        ('echo "today: $(date) > not a file" > log.txt', {"log.txt": "create"}),
+        # comparisons are not redirects
+        ("if [[ $a > $b ]]; then echo hi; fi", {}),
+        ("i=$((i > 2 ? 1 : 0)); echo $i", {}),
+        ('python3 -c "print(open(open_p()).read())" > o.txt', {"o.txt": "create"}),
+        # quoted or escaped punctuation is text, not syntax
+        ('grep -n ">" src/app.ts', {}),
+        ("grep -rn '>>' src/ && cut -d '>' -f2 names.txt", {}),
+        ("echo ';' rm x; echo \\> y; echo \\; rm z", {}),
+        ('grep "[[" f > out.txt', {"out.txt": "create"}),
+        ("echo $((1<<2))\ntouch x", {"x": "create"}),
+        # quoted brackets, parens and globs are part of the name (Next.js routes)
+        ('rm -rf "src/app/[id]/page.tsx"', {"src/app/[id]/page.tsx": "delete"}),
+        ("mv 'app/[id]/a.tsx' 'app/[id]/b.tsx'", {"app/[id]/a.tsx": "rename-from", "app/[id]/b.tsx": "rename-to"}),
+        ("rm src/app/\\[id\\]/page.tsx", {"src/app/[id]/page.tsx": "delete"}),
+        ('git rm -q -r "src/app/api/x/[blockId]/step-b"', {"src/app/api/x/[blockId]/step-b": "delete"}),
+        ('rm -f *.log; rm "*.log"', {"*.log": "delete"}),
+        ("cat > x.sh <<\\EOF\nrm y\nEOF\ntouch after", {"x.sh": "create", "after": "create"}),
+        # case patterns and script wrappers
+        ('bash -o pipefail -c "rm a.txt"', {"a.txt": "delete"}),
+        ('powershell -ExecutionPolicy Bypass -Command "rm b.txt"', {"b.txt": "delete"}),
+        ("case $x in (a|b) rm a.txt ;; *) rm b.txt ;; esac", {"a.txt": "delete", "b.txt": "delete"}),
+        ('powershell -Command "echo 1 > b.txt"', {"b.txt": "create"}),
+        ('env FOO=1 bash -lc "rm q.txt"', {"q.txt": "delete"}),
+        # comments are not commands
+        ("npm run build  # then rm -rf dist", {}),
+        # `&&` inside `[[ … ]]` doesn't end the test
+        ("[[ $a > 1.0 && $b > lim ]] && echo ok", {}),
+        # `git rm --cached` only unstages; option values are not files
+        ("git rm -r --cached node_modules && git rm old.txt", {"old.txt": "delete"}),
+        ('touch -d "2 days ago" x; touch -r ref.txt y', {"x": "create", "y": "create"}),
+        ("mv -t dest a b; cp -t dest a b", {}),
+    ],
+)
+def test_shell_file_ops_reads_commands_like_the_shell(cmd, expected):
+    got = sm.file_ops("Bash", {"command": cmd}, "/repo")
+    assert got == {os.path.normpath(f"/repo/{p}"): op for p, op in expected.items()}
+
+
+@pytest.mark.parametrize(
+    "cmd, expected",
+    [
+        # `cd` applies to everything after it, redirects included
+        ("cd apps/web && cat > scripts/a.ts <<'EOF'\nx\nEOF", {"/repo/apps/web/scripts/a.ts": "create"}),
+        ("touch a; cd /tmp; rm b", {"/repo/a": "create", "/tmp/b": "delete"}),
+        # a variable set earlier in the same command resolves
+        ("S=/tmp/s; cat > $S/sa.py <<'EOF'\nrm -rf x\nEOF", {"/tmp/s/sa.py": "create"}),
+        ("D=/a; P=${D}/pr; cd $P && mv 49.jpg 49c.jpg", {"/a/pr/49.jpg": "rename-from", "/a/pr/49c.jpg": "rename-to"}),
+        ("export O=/out; cp x $O/y", {"/out/y": "create"}),
+        # a quoted or escaped `~` is a literal folder name; only a bare `~` is home
+        ('touch "~/notes.md"; rm \\~/x', {"/repo/~/notes.md": "create", "/repo/~/x": "delete"}),
+        ('D="~/x"; touch $D/f', {"/repo/~/x/f": "create"}),
+        # an unquoted variable with spaces or a glob is split by the shell: unknown
+        ('FILES="a.txt b.txt"; rm $FILES; P="*.pyc"; rm -f $P', {}),
+        ('FILES="a.txt b.txt"; rm "$FILES"', {"/repo/a.txt b.txt": "delete"}),
+        ("rm '$HOME/x'", {"/repo/$HOME/x": "delete"}),
+        # copying or moving into a folder changes the files inside it
+        ("cp a.py dir/; cp a b out", {"/repo/dir/a.py": "create", "/repo/out/a": "create", "/repo/out/b": "create"}),
+        ("mv a.txt b.txt docs", {"/repo/a.txt": "rename-from", "/repo/docs/a.txt": "rename-to",
+                                 "/repo/b.txt": "rename-from", "/repo/docs/b.txt": "rename-to"}),
+        # `bash -c "…"`: the outer quotes expand `$X` first; unknown ones stay unknown
+        ('X=/tmp/d; bash -c "rm \'$X\'/f"', {"/tmp/d/f": "delete"}),
+        ("bash -c \"echo > '$(date).log'\"; bash -lc \"cd '$DIR' && rm x\"", {}),
+        ('X=/t; rm "${X}/f"', {"/t/f": "delete"}),
+        # copying a folder's contents names the destination, not a folder inside it
+        ("cp -r src/. dest/", {"/repo/dest": "create"}),
+        ("cp -r a/ b/ c/", {}),
+        ("cp -rt dest a b; mv -vt dest c d", {}),
+        # `=` can be part of a file name; a leading `NAME=value` is still an assignment
+        ("touch foo=bar; rm name=with-equals; A=1 rm a.txt", {"/repo/foo=bar": "create", "/repo/name=with-equals": "delete", "/repo/a.txt": "delete"}),
+        ('cd $DIR && bash -c "rm a.txt"', {}),
+        # a variable holding quoted punctuation keeps it as text
+        ('A="src/app/(admin)/admin"; cat > $A/page.tsx', {"/repo/src/app/(admin)/admin/page.tsx": "create"}),
+        ('F="report (1).pdf"; mv "$F" out.pdf', {"/repo/report (1).pdf": "rename-from", "/repo/out.pdf": "rename-to"}),
+        ('OUT="build;tmp"; echo hi > $OUT/x', {"/repo/build;tmp/x": "create"}),
+        # a loop or `read` rebinds the variable, so the earlier literal no longer applies
+        ("S=/tmp/a; cp x $S/y; for S in /tmp/b /tmp/c; do rm $S/z; done", {"/tmp/a/y": "create"}),
+        ("S=/tmp/a; while read -r S; do rm $S/z; done < list.txt", {}),
+        # anything that can't be known from the text records nothing
+        ("rm -f $UNSET/x", {}),
+        ("X=$(pwd); rm $X/y", {}),
+        ("for f in a b; do rm $f; done", {}),
+        ("rm -f *.jar dist/{a,b}", {}),
+        ("cd $SOMEWHERE && rm local.txt && rm /abs/kept.txt", {"/abs/kept.txt": "delete"}),
+        ("echo 'unterminated", {}),
+        # `( … )` and `$( … )` are subshells: a `cd` or variable inside doesn't leak out
+        ("(cd frontend && npm run build) && rm -f build.log", {"/repo/build.log": "delete"}),
+        ("ROOT=$(cd .. && pwd); rm -f build.log", {"/repo/build.log": "delete"}),
+        ("x=$(cd sub; ls); rm y", {"/repo/y": "delete"}),
+        ("D=/a; (D=/b); rm $D/y", {"/a/y": "delete"}),
+        # a `)` glued to a redirect still closes the subshell
+        ("(cd sub && make)>build.log 2>&1 && touch done", {"/repo/build.log": "create", "/repo/done": "create"}),
+        ("x=$(cd sub && pwd)>/dev/null; touch y", {"/repo/y": "create"}),
+        ("(cd sub)<in; touch y", {"/repo/y": "create"}),
+        ("echo '(' ; cd sub; echo ')' ; touch f", {"/repo/sub/f": "create"}),
+        ("(cd sub && case $1 in a) ;; esac; touch f)", {"/repo/sub/f": "create"}),
+        ("echo $((1+2))>out; touch y", {"/repo/out": "create", "/repo/y": "create"}),
+        # process substitution is not a file
+        ("diff <(sort a) <(sort b) > d.txt; cat <(cd sub; ls) && rm z", {"/repo/d.txt": "create", "/repo/z": "delete"}),
+        # nested quotes inside a quoted `$( … )`: the substitution is skipped, the rest is read
+        ('echo "$(git log -1 --format="%h > %s")" > last.txt', {"/repo/last.txt": "create"}),
+        ('until [ "$(sqlite3 db "select 1")" = 1 ]; do sleep 1; done; touch ok', {"/repo/ok": "create"}),
+        # a `C:\` inside quotes or a comment doesn't switch to Windows parsing
+        ('python -c "print(\\"x > y\\")" # C:\\Users', {}),
+        # arithmetic inside a subshell still closes the subshell
+        ("x=$(cd /tmp && echo $((1+2))) && rm f", {"/repo/f": "delete"}),
+        ("n=$(cd build && echo $(($(ls | wc -l)+1))) && rm f", {"/repo/f": "delete"}),
+        # but a `{ … }` group runs in the same shell
+        ("{ cd sub; rm x; }; rm y", {"/repo/sub/x": "delete", "/repo/sub/y": "delete"}),
+        # folders the text doesn't name
+        ("cd /tmp && cd - && rm x", {}),
+        ("pushd sub; rm x; popd; rm z", {"/repo/sub/x": "delete", "/repo/z": "delete"}),
+        ("pushd; rm z", {}),
+        ("D=/a; D+=b; rm $D/y", {}),
+        # a line continuation joins the two lines
+        ("echo x > a\\\nb", {"/repo/ab": "create"}),
+    ],
+)
+def test_shell_file_ops_resolves_cd_and_variables(cmd, expected):
+    got = sm.file_ops("Bash", {"command": cmd}, "/repo")
+    assert got == {os.path.normpath(p): op for p, op in expected.items()}
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["bash", "-lc", "rm -f a.txt 2>&1 | tail -1"], {"a.txt": "delete"}),
+        (["bash", "-l", "-c", "rm a.txt"], {"a.txt": "delete"}),
+        (["/usr/bin/env", "bash", "-lc", "rm a.txt"], {"a.txt": "delete"}),
+        (["pwsh", "-NoProfile", "-Command", "rm a.txt"], {"a.txt": "delete"}),
+        (["cmd.exe", "/c", "echo 1 > a.txt"], {"a.txt": "create"}),
+        (["bash", "-lc", "echo 1 >> a.txt"], {"a.txt": "modify"}),
+        (["bash", "-lc", "cp src.txt a.txt"], {"a.txt": "create"}),
+        (["bash", "-lc", "mv a.txt b.txt"], {"a.txt": "rename-from", "b.txt": "rename-to"}),
+        (["rm", "a b.txt"], {"a b.txt": "delete"}),
+        (["rm a.txt"], {"a.txt": "delete"}),
+    ],
+)
+def test_argv_shell_commands_are_parsed(argv, expected):
+    ops = sm.file_ops("shell", {"command": argv}, "/repo")
+    assert ops == {os.path.normpath(f"/repo/{p}"): op for p, op in expected.items()}
+
+
+_SHELL_JUNK = re.compile(r"^(?:\||&|<|>|2>&1|null|None|tail|head|cat)$|[|<>&]")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "rm -f x 2>&1 | tail -5 | head -2 && cat y | grep z >/dev/null 2>&1",
+        "cp a b 2>/dev/null || mv c d >&2; touch e &> /dev/null",
+        "cat > f.py <<'EOF'\ndef g() -> None:\n    return a > b and c < d\nEOF",
+        "node -e 'x => x > 1 ? console.log(null) : 0' | tail -1",
+    ],
+)
+def test_shell_file_ops_never_records_operators_or_tokens_as_files(cmd):
+    for p in sm.file_ops("Bash", {"command": cmd}, "/repo"):
+        assert not _SHELL_JUNK.search(os.path.basename(p)), (cmd, p)
+
+
+def test_shell_file_ops_survives_odd_input():
+    assert sm.file_ops("Bash", {"command": "rm x", "workdir": 5}, None) == {"x": "delete"}
+    assert sm.file_ops("Bash", {"command": "rm x", "workdir": 5}, "/r") == {os.path.normpath("/r/x"): "delete"}
+    # one huge literal word is skipped instead of parsed (shlex is quadratic on it)
+    assert sm.file_ops("Bash", {"command": "echo " + "a" * 200_000 + " > o"}, "/r") == {}
+
+
+def test_shell_file_ops_keeps_windows_backslash_paths(monkeypatch):
+    import ntpath
+    import types
+
+    fake_os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+    fake_os.path = ntpath
+    monkeypatch.setattr(sm, "os", fake_os)
+    cwd = r"C:\proj"
+    assert sm.file_ops("Bash", {"command": r"rm .\build\out.txt"}, cwd) == {r"C:\proj\build\out.txt": "delete"}
+    assert sm.file_ops("Bash", {"command": r"rm C:\proj\old.txt"}, cwd) == {r"C:\proj\old.txt": "delete"}
+    assert sm.file_ops("Bash", {"command": r"cp src\a.ts dist\a.ts"}, cwd) == {r"C:\proj\dist\a.ts": "create"}
+    # `\\"` inside double quotes is a literal quote
+    assert sm.file_ops("Bash", {"command": 'python -c "print(\\"a > b\\")" > res.txt'}, cwd) == {r"C:\proj\res.txt": "create"}
+    # Gemini CLI, Antigravity and Cursor spans may carry no cwd at all
+    assert sm.file_ops("Bash", {"command": r"rm C:\proj\x.txt"}, None) == {r"C:\proj\x.txt": "delete"}
+    assert sm.file_ops("Bash", {"command": r"cd C:\proj && rm x.txt"}, None) == {r"C:\proj\x.txt": "delete"}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'A="src/app/(admin)/admin"; cat > $A/page.tsx',
+        "D='/tmp/a(b)'; touch \"$D/x\"; bash -c 'touch \"/tmp/c;d\"'",
+        'echo "<|>&;()[]*?{}" > "o[1](2).txt"',
+    ],
+)
+def test_shell_file_ops_never_leaks_masking_characters(cmd):
+    for p in sm.file_ops("Bash", {"command": cmd}, "/repo"):
+        assert not any("\ue000" <= ch <= "\uf8ff" for ch in p), (cmd, p)
+
+
+def test_shell_file_ops_does_not_change_shell_verb():
+    # `_shell_verb` keeps its own assignment rule (array subscripts included)
+    assert sm._shell_verb("arr[0]=1; npm test") == "npm test"
