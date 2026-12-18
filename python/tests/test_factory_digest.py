@@ -486,6 +486,118 @@ def test_show_json_shape_is_one_card():
     assert card.id == CARD_A and card.attempts[0].ended_at is None and card.published_at is None
 
 
+# ---------------------------------------------------------------- quota and verifier runs
+def _usage_status(*windows: dict[str, Any], error: str | None = None) -> dict[str, Any]:
+    """``openclaw gateway call usage.status`` output for one provider."""
+    provider: dict[str, Any] = {"provider": "openai", "displayName": "OpenAI", "windows": list(windows)}
+    if error is not None:
+        provider["error"] = error
+    return {"updatedAt": _ms(NOW), "providers": [provider]}
+
+
+@pytest.mark.parametrize(
+    ("used", "reset_in", "low"),
+    [
+        (70, timedelta(days=3), True),
+        (69, timedelta(days=3), False),
+        (100, timedelta(days=1), True),
+        (90, timedelta(hours=23), False),
+        (90, None, True),
+    ],
+)
+def test_a_week_with_30_percent_or_less_left_warns_unless_it_resets_before_the_next_digest(used, reset_in, low):
+    week: dict[str, Any] = {"label": "Week", "usedPercent": used}
+    if reset_in is not None:
+        week["resetAt"] = _ms(NOW + reset_in)
+    quota = fd.parse_quota(_usage_status({"label": "5h", "usedPercent": 99, "resetAt": _ms(NOW)}, week), _ms(NOW))
+    doc = fd.build_digest([], [], now_ms=_ms(NOW), days=7, prefixes=[], quota=quota)
+    [window] = doc["quota"]["windows"]
+    assert (window["window"], window["usedPercent"], window["low"]) == ("Week", used, low)
+    md = fd.render_markdown(doc).splitlines()
+    warning = [line for line in md if line.startswith("**Quota warning:**")]
+    assert bool(warning) == low
+    if low:
+        assert md.index(warning[0]) == 2
+        assert f"OpenAI Week has {100 - used}% left" in warning[0]
+
+
+def test_the_quota_section_shows_each_weekly_window_and_provider_errors():
+    raw = _usage_status({"label": "Week", "usedPercent": 45, "resetAt": _ms(NOW + timedelta(days=4, hours=7))})
+    raw["providers"].append({"provider": "anthropic", "displayName": "Claude", "windows": [], "error": "HTTP 401"})
+    doc = fd.build_digest([], [], now_ms=_ms(NOW), days=7, prefixes=[], quota=fd.parse_quota(raw, _ms(NOW)))
+    assert doc["quota"]["checkedAt"] == _iso(NOW)
+    md = fd.render_markdown(doc)
+    assert "## Model quota" in md
+    assert "- OpenAI Week: 45% used, resets 2026-10-21 (4.3 days), checked " + _iso(NOW) in md
+    assert "- Claude: HTTP 401" in md
+    assert "Quota warning" not in md
+    assert "## Model quota" not in fd.render_markdown(fd.build_digest([], [], now_ms=_ms(NOW), days=7, prefixes=[]))
+
+
+def _usage_row(key: str, total: int | None, *, fresh: int = 0, cost: float = 0.0, priced: bool = False) -> dict[str, Any]:
+    """One ``sessions.usage`` row; ``total`` None is a row the Gateway was still computing."""
+    row: dict[str, Any] = {"key": key, "agentId": key.split(":")[1], "modelProvider": "openai", "model": "gpt-6.1-sol"}
+    if total is None:
+        row.update(usage=None, computing=True)
+    else:
+        row["usage"] = {"totalTokens": total, "input": fresh - 10, "output": 10, "totalCost": cost,
+                        "missingCostEntries": 0 if priced else 3}
+    return row
+
+
+def test_verifier_runs_are_reported_per_round_from_the_gateway_session_usage():
+    a8, b8 = CARD_A[:8], CARD_B[:8]
+    rows = [
+        _usage_row(f"agent:verifier:verify-{a8}-r1-v0", 1_200_000, fresh=46_000),
+        _usage_row(f"agent:verifier:verify-{a8}-r0-v0", 900_000, fresh=30_000),
+        _usage_row(f"agent:verifier-claude:verify-{a8}-r1-x1", 2_100_000, fresh=80_000, cost=1.234, priced=True),
+        _usage_row(f"agent:verifier:verify-{a8}-r1-v1", None),
+        _usage_row(f"agent:verifier:verify-{a8}-r1-v0-f2", 300_000, fresh=10_000),
+        _usage_row(f"agent:verifier:verify-{a8}-r1-v2-f1-p1", 100_000, fresh=5_000),
+        _usage_row(f"agent:verifier:verify-{b8}-r0-v0", 5),
+        _usage_row(f"agent:chef:verify-{a8}-notes", 7),
+    ]
+    runs = fd.parse_verifier_runs({"sessions": rows})
+    cards = fd.parse_cards({"cards": [_card(CARD_A, "Card A", [], published=_at(11, 0)),
+                                      _card(CARD_GONE, "Card C", [], published=_at(11, 0))]})
+    doc = fd.build_digest(cards, [], now_ms=_ms(NOW), days=7, prefixes=[], verifier_runs=runs)
+    by = _by_id(doc)
+    assert by[CARD_GONE]["verifierRuns"] == []
+    got = [(r["round"], r["slot"], r["tokens"], r["freshTokens"], r["costUsd"]) for r in by[CARD_A]["verifierRuns"]]
+    assert got == [
+        (0, "verifier", 900_000, 30_000, None),
+        (1, "verifier", 1_200_000, 46_000, None),
+        (1, "verifier", 300_000, 10_000, None),
+        (1, "verifier", None, None, None),
+        (1, "verifier", 100_000, 5_000, None),
+        (1, "cross", 2_100_000, 80_000, 1.234),
+    ]
+    assert by[CARD_A]["verifierRuns"][0]["model"] == "openai/gpt-6.1-sol"
+    md = fd.render_markdown(doc)
+    assert "## Verifier runs" in md
+    assert "- Card A round 0: verifier 900k tokens (30k fresh)\n" in md
+    assert ("- Card A round 1: verifier 1.20M tokens (46k fresh); "
+            "verifier 300k tokens (10k fresh); verifier usage not computed yet; "
+            "verifier 100k tokens (5k fresh); cross-verifier 2.10M tokens (80k fresh), $1.23") in md
+    assert "Card C" not in md.split("## Verifier runs")[1]
+    assert "6 verifier runs, 4.60M tokens (171k fresh); 1 not computed yet." in md
+    no_input = fd.build_digest(cards, [], now_ms=_ms(NOW), days=7, prefixes=[])
+    assert all(c["verifierRuns"] is None for c in no_input["cards"])
+    assert "## Verifier runs" not in fd.render_markdown(no_input)
+
+
+@pytest.mark.parametrize("raw", [[], {"providers": "x"}])
+def test_malformed_quota_raises_the_digest_error(raw):
+    with pytest.raises(fd.DigestError, match="usage.status"):
+        fd.parse_quota(raw, _ms(NOW))
+
+
+@pytest.mark.parametrize("raw", [[], {"sessions": "x"}])
+def test_malformed_session_usage_raises_the_digest_error(raw):
+    with pytest.raises(fd.DigestError, match="sessions.usage"):
+        fd.parse_verifier_runs(raw)
+
+
 # ---------------------------------------------------------------- CLI
 _METRICS = {
     "type": ["object", "null"],
@@ -519,13 +631,26 @@ _STR_OR_NULL = {"type": ["string", "null"]}
 DIGEST_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["schema", "builtAt", "window", "cards", "unmatchedSessions", "nodes"],
+    "required": ["schema", "builtAt", "window", "cards", "unmatchedSessions", "nodes", "quota"],
     "properties": {
         "schema": {"const": "agentplay-factory-digest/v1"},
         "builtAt": {"type": "string"},
         "window": {"type": "object", "additionalProperties": False, "required": ["from", "to", "days"],
                    "properties": {"from": {"type": "string"}, "to": {"type": "string"}, "days": {"type": "integer"}}},
         "unmatchedSessions": {"type": "array", "items": {"type": "string"}},
+        "quota": {"type": ["object", "null"], "additionalProperties": False,
+                  "required": ["checkedAt", "windows", "errors"],
+                  "properties": {
+                      "checkedAt": _STR_OR_NULL,
+                      "windows": {"type": "array", "items": {
+                          "type": "object", "additionalProperties": False,
+                          "required": ["provider", "displayName", "window", "usedPercent", "resetAt", "daysToReset",
+                                       "low"],
+                          "properties": {"provider": {"type": "string"}, "displayName": {"type": "string"},
+                                         "window": {"type": "string"}, "usedPercent": {"type": "number"},
+                                         "resetAt": _STR_OR_NULL, "daysToReset": {"type": ["number", "null"]},
+                                         "low": {"type": "boolean"}}}},
+                      "errors": {"type": "object", "additionalProperties": {"type": "string"}}}},
         "nodes": {"type": "object", "additionalProperties": {
             "type": "object", "additionalProperties": False, "required": ["pulledAt", "skills"],
             "properties": {"pulledAt": _STR_OR_NULL, "skills": {"type": "array", "items": {"type": "string"}}}}},
@@ -534,7 +659,7 @@ DIGEST_SCHEMA = {
             "additionalProperties": False,
             "required": ["cardId", "title", "labels", "status", "publishedAt", "pullRequestUrl", "headCommit",
                          "baseCommit", "reworkRound", "reviews", "sessions", "totals", "attempts", "unattributed",
-                         "flags", "skillLoadFailures"],
+                         "flags", "skillLoadFailures", "verifierRuns"],
             "properties": {
                 "cardId": {"type": "string"}, "title": {"type": "string"}, "status": {"type": "string"},
                 "labels": {"type": "array", "items": {"type": "string"}},
@@ -544,6 +669,14 @@ DIGEST_SCHEMA = {
                 "sessions": {"type": "array", "items": {"type": "string"}},
                 "totals": _METRICS, "unattributed": _METRICS,
                 "flags": {"type": "array", "items": {"enum": list(fd.FLAGS)}},
+                "verifierRuns": {"type": ["array", "null"], "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["round", "slot", "sessionKey", "model", "tokens", "freshTokens", "costUsd"],
+                    "properties": {"round": {"type": "integer"}, "slot": {"enum": ["verifier", "cross"]},
+                                   "sessionKey": {"type": "string"}, "model": _STR_OR_NULL,
+                                   "tokens": {"type": ["integer", "null"]},
+                                   "freshTokens": {"type": ["integer", "null"]},
+                                   "costUsd": {"type": ["number", "null"]}}}},
                 "skillLoadFailures": {"type": "array", "items": {
                     "type": "object", "additionalProperties": False,
                     "required": ["name", "node", "installed", "installedAs", "inRepo"],
@@ -634,6 +767,28 @@ def test_cli_reads_stdin_and_defaults_to_the_store(env, monkeypatch, capsys):
     assert cli.main(["factory-digest", "--cards", "-", "--now", _iso(NOW), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["cards"][0]["sessions"] == [_sid(1)]
     assert (env["sm"] / "digests" / "factory-latest.md").is_file()
+
+
+def test_cli_reads_quota_and_session_usage_files(env, capsys):
+    cards = env["tmp"] / "cards.json"
+    cards.write_text(json.dumps({"cards": [_card(CARD_A, "Card A", [], published=_at(11, 0))]}))
+    quota = env["tmp"] / "quota.json"
+    quota.write_text(json.dumps(_usage_status({"label": "Week", "usedPercent": 75,
+                                               "resetAt": _ms(NOW + timedelta(days=2))})))
+    usage = env["tmp"] / "usage.json"
+    usage.write_text(json.dumps({"sessions": [_usage_row(f"agent:verifier:verify-{CARD_A[:8]}-r0-v0", 10)]}))
+    argv = ["factory-digest", "--cards", str(cards), "--now", _iso(NOW), "--out", str(env["tmp"] / "out"),
+            "--quota", str(quota), "--session-usage", str(usage)]
+    assert cli.main(argv) == 0
+    doc = json.loads((env["tmp"] / "out" / "factory-latest.json").read_text())
+    jsonschema.validate(doc, DIGEST_SCHEMA)
+    assert doc["quota"]["windows"][0]["low"] is True
+    assert [r["tokens"] for r in doc["cards"][0]["verifierRuns"]] == [10]
+    capsys.readouterr()
+
+    usage.write_text("not json")
+    assert cli.main(argv) == 1
+    assert "can't read sessions.usage" in capsys.readouterr().err
 
 
 def test_cli_reports_a_malformed_cards_file(env, capsys):

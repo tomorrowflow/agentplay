@@ -305,7 +305,7 @@ A card with nothing to trace writes nothing. A rerun overwrites the same `<owner
 
 ### Factory digests
 
-`agentplay factory-digest` joins the maps of an OpenClaw software factory's sessions with the factory's Workboard cards (`openclaw workboard list --json`) and writes `$AGENTPLAY_HOME/digests/factory-<YYYY-MM-DD>.json`, a Markdown table beside it, and `factory-latest.json` and `.md` copies. A session belongs to a card when its transcript's project directory ends in `-wb-<cardId>`. A rerun on the same day overwrites that day's files. With `--card`, the command prints the digest of the named cards (Markdown, or JSON with `--json`) and writes nothing; with `--out` as well, it writes `factory-cards-<YYYY-MM-DD>.json` and `.md` to that folder. Neither touches the nightly files.
+`agentplay factory-digest` joins the maps of an OpenClaw software factory's sessions with the factory's Workboard cards (`openclaw workboard list --json`) and writes `$AGENTPLAY_HOME/digests/factory-<YYYY-MM-DD>.json`, a Markdown table beside it, and `factory-latest.json` and `.md` copies. A session belongs to a card when its transcript's project directory ends in `-wb-<cardId>`. A rerun on the same day overwrites that day's files. With `--card`, the command prints the digest of the named cards (Markdown, or JSON with `--json`) and writes nothing; with `--out` as well, it writes `factory-cards-<YYYY-MM-DD>.json` and `.md` to that folder. Neither touches the nightly files. `--quota <file>` adds the Gateway's weekly quota windows (the output of `openclaw gateway call usage.status --json`), and `--session-usage <file>` adds each card's verifier runs (the output of `openclaw gateway call sessions.usage --json`, or several such outputs merged into one `{"sessions": [...]}`).
 
 ```jsonc
 {
@@ -335,11 +335,23 @@ A card with nothing to trace writes nothing. A rerun overwrites the same `<owner
       "skillLoadFailures": [
         { "name": "grilling", "node": "linux-factory-mini", "installed": false,
           "installedAs": ["mattpocock-skills:grilling"], "inRepo": false }
+      ],
+      "verifierRuns": [
+        { "round": 1, "slot": "verifier", "sessionKey": "agent:verifier:verify-3f1c0a2b-r1-v0",
+          "model": "openai/gpt-6.1-sol", "tokens": 1267970, "freshTokens": 46355, "costUsd": null }
       ] }
   ],
   "unmatchedSessions": ["local:claude-code:9a0b…"],
   "nodes": {
     "linux-factory-mini": { "pulledAt": "2026-10-16T02:00:00Z", "skills": ["mattpocock-skills:grilling", "pstack:how"] }
+  },
+  "quota": {
+    "checkedAt": "2026-10-17T05:59:40Z",
+    "windows": [
+      { "provider": "openai", "displayName": "OpenAI", "window": "Week", "usedPercent": 76,
+        "resetAt": "2026-10-21T19:38:30Z", "daysToReset": 4.6, "low": true }
+    ],
+    "errors": {}
   }
 }
 ```
@@ -352,4 +364,6 @@ A card with nothing to trace writes nothing. A rerun overwrites the same `<owner
 - **`skillLoadFailures`** has one entry per failed skill and node, where the node is the one whose session made the failed call. A session's node is the folder above `projects/` in its transcript path, so a transcript at `<archive>/<node>/projects/<project>/<id>.jsonl` belongs to `<node>`, and a local one to `.claude`. `installed` says whether that exact name is in the node's inventory, and is null when the node has none. `installedAs` lists the other installed names with the same part after the last `:`, so a call to `grilling` on a node that has `mattpocock-skills:grilling` names it. `inRepo` says whether the card's repository had the skill as a project skill (`.claude/skills/**/SKILL.md`, named by the folder that holds it, or `.claude/commands/**/*.md`) at the card's `baseCommit`, matching the exact name or the part after the last `:`. It is null without `--repo-path <clone>`, without a `baseCommit`, or when the clone lacks that commit; the digest never fetches. The Markdown writes each as `grilling on <node>: not installed, installed as mattpocock-skills:grilling, not in repo at <sha7>` after the card in the `skill-load-failed` flag line, leaving out the repo part when `inRepo` is null. When `inRepo` is true and `installed` is not, the cause is known and the line reads `verify-ios on <node>: project skill at <sha7>, which factory runs cannot load`: OpenClaw starts every factory run with `--setting-sources user`, so the Skill tool there never sees the repo's `.claude/skills`.
 - **`unmatchedSessions`** are factory sessions whose card is not in the input.
 - **`nodes`** lists each node of the digest's cards' sessions with its skill inventory, read from the node's folder, which the nightly pull fills with the same layout as `~/.claude`. `pulledAt` is the content of `skills-pulled-at`. Without that file there is no inventory: `pulledAt` is null, `skills` is empty, and the digest never claims a skill is not installed. `skills` holds the names a session there could invoke. Personal skills (`skills/**/SKILL.md`, named by the folder that holds `SKILL.md`) and commands (`commands/**/*.md`, named by the file stem) are bare. Plugin skills and commands are `<plugin>:<name>`, where `<plugin>` is the `name` in the plugin's `.claude-plugin/plugin.json`, else its folder name. The plugins counted are the install paths in `plugins/installed_plugins.json`, moved from the node's `~/.claude` onto its folder, so an older version left in `plugins/cache` does not count, and every plugin under `plugins/synced`. A synced plugin folder's `~gN` suffix is dropped from its fallback name. The Markdown adds a `## Node skills` section with one line per node, its skill count and pull date, or `no inventory`.
+- **`quota`** is null without `--quota`. `windows` holds each provider's `Week` window (the label codex and minimax give their seven-day window; other providers label it differently and are not listed); a `groupLabel` is added in parentheses. `daysToReset` is the time from the digest's end to `resetAt`, in days with one decimal. A window is `low` when 30% or less of it is left and it resets a day or more after the digest's end, so it will not refill before the next nightly digest; a window without `resetAt` is low on what is left alone. `errors` maps a provider's display name to the error its usage fetch reported. The Markdown puts a `**Quota warning:** <provider> Week has <n>% left and resets <date> (<days> days).` line under the title for each low window, and adds a `## Model quota` section with one line per window (with the snapshot's `checkedAt`, which can be stale) and error.
+- **`verifierRuns`** is null without `--session-usage`, and otherwise lists the card's verification sessions: rows whose key is `agent:<agentId>:verify-<card8>-r<round>-v<n>` (`slot` `verifier`) or `-x<n>` (`slot` `cross`, the cross-verifier), optionally followed by the fallthrough suffixes `-f<n>` and `-p<n>` (manual `-m<n>` verify keys are left out), matched to the card by the first 8 characters of its id, ordered by round, verifier before cross-verifier, then `n`, then session key. `tokens` is the session's `totalTokens` and `freshTokens` its input plus output tokens; both are null while the Gateway was still computing the session's usage. `costUsd` is the session's `totalCost` when every request had a price, and null otherwise (a subscription model has none). The Markdown adds a `## Verifier runs` section with one line per card and round, each run as `verifier 1.27M tokens (46k fresh)` plus its cost when it has one, and a total line.
 - `title` and `labels` are the card's own text. They live only in these files.

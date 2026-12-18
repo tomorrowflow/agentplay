@@ -290,6 +290,7 @@ It reads only the local index, so it needs no map files and makes no network cal
 | `--days 7`, `--card <id>` | factory-digest | cards published in the last N days, or this card (repeatable, id prefix); `--card` prints the digest and writes `factory-cards-<date>` files only with `--out` |
 | `--out <dir>`, `--now <iso>` | factory-digest | output folder (default `~/.agentplay/digests`); end the window at this time |
 | `--repo-path <dir>` | factory-digest | a local git clone of the cards' repository; each failed skill then says whether the repo had it as a project skill at the card's base commit (default: not checked) |
+| `--quota <file>`, `--session-usage <file>` | factory-digest | the Gateway's `usage.status` and `sessions.usage` output; adds each provider's weekly window with a warning at 30% left, and each card's verifier runs per round |
 | `--card <id>` | factory-review | only this card (repeatable, id prefix); default: every card with a published PR |
 
 ## The session map format
