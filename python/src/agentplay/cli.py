@@ -559,10 +559,14 @@ def cmd_factory_digest(args: argparse.Namespace) -> int:
             raise fd.DigestError(f"can't read --now {args.now!r}; use an ISO time like 2026-10-17T06:00:00Z") from None
         if now.tzinfo is None:
             now = now.replace(tzinfo=UTC)
+        now_ms = int(now.timestamp() * 1000)
         cards = fd.load_cards(args.cards, sys.stdin)
-        doc = fd.build_digest(cards, fd.load_sessions(st), now_ms=int(now.timestamp() * 1000),
+        quota = fd.parse_quota(fd.load_json(args.quota, "usage.status"), now_ms) if args.quota else None
+        runs = fd.parse_verifier_runs(fd.load_json(args.session_usage, "sessions.usage")) if args.session_usage else None
+        doc = fd.build_digest(cards, fd.load_sessions(st), now_ms=now_ms,
                               days=args.days, prefixes=args.card or [],
-                              repo_path=Path(args.repo_path) if args.repo_path else None)
+                              repo_path=Path(args.repo_path) if args.repo_path else None,
+                              quota=quota, verifier_runs=runs)
         out_dir = Path(args.out) if args.out else (None if args.card else st.base / "digests")
         out = fd.save_digest(out_dir, doc, picked=bool(args.card)) if out_dir else None
     except fd.DigestError as exc:
@@ -888,6 +892,12 @@ def parser() -> argparse.ArgumentParser:
     fdg.add_argument("--repo-path", metavar="DIR",
                      help="a local git clone of the cards' repository; says whether a failed skill was a project "
                           "skill at the card's base commit")
+    fdg.add_argument("--quota", metavar="PATH",
+                     help="`openclaw gateway call usage.status --json` output; adds each provider's weekly window "
+                          "and a warning when 30%% or less is left")
+    fdg.add_argument("--session-usage", metavar="PATH",
+                     help="`openclaw gateway call sessions.usage --json` output; adds each card's verifier runs "
+                          "per round")
     fdg.add_argument("--out", metavar="DIR", help="output folder (default: $AGENTPLAY_HOME/digests)")
     fdg.add_argument("--now", metavar="ISO", help="end the window at this time instead of now")
     fdg.add_argument("--json", action="store_true", help="print the digest document")

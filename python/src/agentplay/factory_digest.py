@@ -4,7 +4,9 @@ Factory cards run ``claude -p`` in a worktree named ``…/wb-<cardId>``, so the
 store's maps of those transcripts can be joined with the Workboard's card JSON
 (``openclaw workboard list --json``). ``agentplay factory-digest`` reports, per
 published card and per attempt, peak context, cost, errors, whether a check ran
-after the last edit, and stop signals. It reads only; it proposes nothing.
+after the last edit, and stop signals. Given the Gateway's ``usage.status`` and
+``sessions.usage`` output, it also reports each provider's weekly quota window
+and each card's verifier runs per round. It reads only; it proposes nothing.
 
 The result is a local-only ``agentplay-factory-digest/v1`` document plus a
 Markdown table under ``$AGENTPLAY_HOME/digests/``. It holds card titles, which
@@ -52,6 +54,12 @@ FLAGS: tuple[Flag, ...] = (
 _ATTEMPT_STATUSES = ("running", "succeeded", "failed", "blocked", "stopped")
 _MS = (int, float)  # Workboard timestamps are epoch milliseconds
 _DENIALS = ("permission_denied", "needs_approval", "blocked")
+# The label every usage provider gives its seven-day window.
+WEEK = "Week"
+QUOTA_LOW_LEFT_PERCENT = 30
+# The verification session key Workboard creates: agent:<agentId>:verify-<card8>-r<round>-v<n>,
+# with -x<n> for the cross-verifier.
+_VERIFY_KEY = re.compile(r"^agent:[^:]+:verify-(?P<card>[^-:]+)-r(?P<round>\d+)-(?P<slot>[vx])(?P<n>\d+)$")
 
 
 class DigestError(Exception):
@@ -391,6 +399,33 @@ class CardDigest(TypedDict):
     unattributed: Metrics | None
     flags: list[Flag]
     skillLoadFailures: list[SkillLoadFailure]
+    verifierRuns: list[VerifierRun] | None  # None without session usage input
+
+
+class VerifierRun(TypedDict):
+    round: int
+    slot: Literal["verifier", "cross"]
+    sessionKey: str
+    model: str | None
+    tokens: int | None  # None while the Gateway was still computing the session's usage
+    freshTokens: int | None
+    costUsd: float | None  # None when a request had no price, as on a subscription
+
+
+class QuotaWindow(TypedDict):
+    provider: str
+    displayName: str
+    window: str
+    usedPercent: float
+    resetAt: str | None
+    daysToReset: float | None
+    low: bool
+
+
+class Quota(TypedDict):
+    checkedAt: str | None
+    windows: list[QuotaWindow]
+    errors: dict[str, str]  # displayName -> the provider's usage error
 
 
 Window = TypedDict("Window", {"from": str, "to": str, "days": int})  # `from` is a keyword
@@ -403,6 +438,84 @@ class FactoryDigest(TypedDict):
     cards: list[CardDigest]
     unmatchedSessions: list[str]
     nodes: dict[str, NodeSkills]
+    quota: Quota | None
+
+
+# --------------------------------------------------------------------------- gateway usage
+def load_json(path: str, what: str) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DigestError(f"can't read {what} from {path}: {exc}") from None
+
+
+def _rows(raw: Any, key: str, what: str) -> list[Any]:
+    if not isinstance(raw, dict) or not isinstance(raw.get(key), list):
+        raise DigestError(f'{what} input must be {{"{key}": [...]}}')
+    return raw[key]
+
+
+def parse_quota(raw: Any, now_ms: int) -> Quota:
+    """The weekly windows of ``usage.status``.
+
+    A window is low when at most 30% of it is left and its reset is a day or
+    more away, so it would not refill before the next nightly digest. A window
+    without a reset time is low on what is left alone.
+    """
+    windows: list[QuotaWindow] = []
+    errors: dict[str, str] = {}
+    for p in _rows(raw, "providers", "usage.status"):
+        provider = _lenient(p, "provider", str)
+        if provider is None:
+            continue
+        name = _lenient(p, "displayName", str) or provider
+        if error := _lenient(p, "error", str):
+            errors[name] = error
+        for w in _lenient(p, "windows", list) or []:
+            used = _lenient(w, "usedPercent", _MS)
+            if _lenient(w, "label", str) != WEEK or used is None:
+                continue
+            reset = _lenient(w, "resetAt", _MS)
+            group = _lenient(w, "groupLabel", str)
+            windows.append({
+                "provider": provider,
+                "displayName": name,
+                "window": f"{WEEK} ({group})" if group else WEEK,
+                "usedPercent": used,
+                "resetAt": iso(None if reset is None else int(reset)),
+                "daysToReset": None if reset is None else round((reset - now_ms) / DAY_MS, 1),
+                "low": 100 - used <= QUOTA_LOW_LEFT_PERCENT and (reset is None or reset - now_ms >= DAY_MS),
+            })
+    checked = _lenient(raw, "updatedAt", _MS)
+    return {"checkedAt": iso(None if checked is None else int(checked)), "windows": windows, "errors": errors}
+
+
+def parse_verifier_runs(raw: Any) -> dict[str, list[VerifierRun]]:
+    """Verification sessions in ``sessions.usage``, by the first 8 characters of their card id."""
+    by_card: dict[str, list[tuple[int, VerifierRun]]] = {}
+    for row in _rows(raw, "sessions", "sessions.usage"):
+        m = _VERIFY_KEY.match(_lenient(row, "key", str) or "")
+        if m is None:
+            continue
+        usage = _lenient(row, "usage", dict)
+        provider, model = _lenient(row, "modelProvider", str), _lenient(row, "model", str)
+        tokens = _lenient(usage, "totalTokens", int)
+        cost = _lenient(usage, "totalCost", _MS)
+        priced = tokens is not None and cost is not None and _lenient(usage, "missingCostEntries", int) == 0
+        by_card.setdefault(m["card"], []).append((int(m["n"]), {
+            "round": int(m["round"]),
+            "slot": "verifier" if m["slot"] == "v" else "cross",
+            "sessionKey": m.group(0),
+            "model": f"{provider}/{model}" if provider and model else model,
+            "tokens": tokens,
+            "freshTokens": None if tokens is None else (
+                (_lenient(usage, "input", int) or 0) + (_lenient(usage, "output", int) or 0)),
+            "costUsd": round(float(cost), 4) if priced and cost is not None else None,
+        }))
+    return {
+        card: [run for _, run in sorted(runs, key=lambda r: (r[1]["round"], r[1]["slot"] == "cross", r[0]))]
+        for card, runs in by_card.items()
+    }
 
 
 # --------------------------------------------------------------------------- metrics
@@ -576,7 +689,10 @@ def node_skills(sessions: list[Session]) -> dict[str, NodeSkills]:
     }
 
 
-def card_digest(card: Card, sessions: list[Session], nodes: dict[str, NodeSkills], repo_path: Path | None) -> CardDigest:
+def card_digest(
+    card: Card, sessions: list[Session], nodes: dict[str, NodeSkills], repo_path: Path | None,
+    verifier_runs: dict[str, list[VerifierRun]] | None = None,
+) -> CardDigest:
     events = timeline(sessions)
     slices, rest = split_attempts(events, card.attempts)
     attempts = [_attempt_digest(a, slices[a.id]) for a in card.attempts]
@@ -599,6 +715,7 @@ def card_digest(card: Card, sessions: list[Session], nodes: dict[str, NodeSkills
         "unattributed": metrics([t.event for t in rest]) if rest else None,
         "flags": card_flags(totals, attempts),
         "skillLoadFailures": skill_load_failures(sessions, nodes, repo),
+        "verifierRuns": None if verifier_runs is None else verifier_runs.get(card.id[:8], []),
     }
 
 
@@ -618,7 +735,8 @@ def select_cards(cards: list[Card], *, now_ms: int, days: int, prefixes: list[st
 
 def build_digest(
     cards: list[Card], sessions: list[Session], *, now_ms: int, days: int, prefixes: list[str],
-    repo_path: Path | None = None,
+    repo_path: Path | None = None, quota: Quota | None = None,
+    verifier_runs: dict[str, list[VerifierRun]] | None = None,
 ) -> FactoryDigest:
     by_card: dict[str, list[Session]] = {}
     for s in sorted(sessions, key=lambda s: s.started_ms):
@@ -633,9 +751,10 @@ def build_digest(
         "schema": DIGEST_SCHEMA,
         "builtAt": iso(now_ms) or "",
         "window": {"from": iso(now_ms - days * DAY_MS) or "", "to": iso(now_ms) or "", "days": days},
-        "cards": [card_digest(c, by_card.get(c.id, []), nodes, repo_path) for c in chosen],
+        "cards": [card_digest(c, by_card.get(c.id, []), nodes, repo_path, verifier_runs) for c in chosen],
         "unmatchedSessions": sorted(s.id for s in sessions if s.card_id not in known),
         "nodes": nodes,
+        "quota": quota,
     }
 
 
@@ -669,11 +788,56 @@ def _failure(f: SkillLoadFailure, base: str | None) -> str:
     return f"{f['name']} on {f['node']}: {state}{hint}{repo}"
 
 
+def _resets(q: QuotaWindow) -> str:
+    if q["resetAt"] is None:
+        return "no reset time"
+    return f"resets {q['resetAt'][:10]} ({q['daysToReset']} days)"
+
+
+def _count(n: int) -> str:
+    return f"{n / 1e6:.2f}M" if n >= 1_000_000 else f"{n / 1000:.0f}k"
+
+
+def _tokens(tokens: int, fresh: int) -> str:
+    return f"{_count(tokens)} tokens ({_count(fresh)} fresh)"
+
+
+def _run(r: VerifierRun) -> str:
+    slot = "verifier" if r["slot"] == "verifier" else "cross-verifier"
+    if r["tokens"] is None or r["freshTokens"] is None:
+        return f"{slot} usage not computed yet"
+    cost = f", ${r['costUsd']:.2f}" if r["costUsd"] else ""
+    return f"{slot} {_tokens(r['tokens'], r['freshTokens'])}{cost}"
+
+
+def _verifier_lines(cards: list[CardDigest]) -> list[str]:
+    lines: list[str] = []
+    for c in cards:
+        rounds: dict[int, list[VerifierRun]] = {}
+        for r in c["verifierRuns"] or []:
+            rounds.setdefault(r["round"], []).append(r)
+        title = _cell(c["title"] or c["cardId"])
+        lines += [f"- {title} round {n}: " + "; ".join(map(_run, rs)) for n, rs in rounds.items()]
+    runs = [r for c in cards for r in c["verifierRuns"] or []]
+    if not runs:
+        return ["No verifier sessions for these cards."]
+    done = [(r["tokens"], r["freshTokens"]) for r in runs if r["tokens"] is not None and r["freshTokens"] is not None]
+    pending = len(runs) - len(done)
+    tail = f"; {pending} not computed yet." if pending else "."
+    total = _tokens(sum(t for t, _ in done), sum(f for _, f in done))
+    return [*lines, "", f"{len(runs)} verifier runs, {total}{tail}"]
+
+
 def render_markdown(doc: FactoryDigest) -> str:
     w = doc["window"]
+    quota = doc["quota"]
+    low = [q for q in quota["windows"] if q["low"]] if quota else []
     lines = [
         f"# Factory digest {w['from'][:10]} to {w['to'][:10]}",
         "",
+        *(f"**Quota warning:** {q['displayName']} {q['window']} has {100 - q['usedPercent']:g}% left "
+          f"and {_resets(q)}." for q in low),
+        *([""] if low else []),
         f"{len(doc['cards'])} cards. The window is the last {w['days']} days of publishing.",
         "",
         "| card | PR | attempts | peak ctx | cost | errors | verify after last edit | flags |",
@@ -700,6 +864,15 @@ def render_markdown(doc: FactoryDigest) -> str:
         for f, cards in flagged:
             if cards:
                 lines.append(f"- **{f}**: " + "; ".join(_flag_entry(f, c) for c in cards))
+    if quota is not None:
+        lines += ["", "## Model quota", ""]
+        lines += [f"- {q['displayName']} {q['window']}: {q['usedPercent']:g}% used, {_resets(q)}"
+                  for q in quota["windows"]]
+        lines += [f"- {name}: {_cell(error)}" for name, error in quota["errors"].items()]
+        if not quota["windows"] and not quota["errors"]:
+            lines.append("No provider reported a weekly window.")
+    if any(c["verifierRuns"] is not None for c in doc["cards"]):
+        lines += ["", "## Verifier runs", "", *_verifier_lines(doc["cards"])]
     if doc["nodes"]:
         lines += ["", "## Node skills", ""]
         for node, inv in doc["nodes"].items():
