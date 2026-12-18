@@ -54,12 +54,14 @@ FLAGS: tuple[Flag, ...] = (
 _ATTEMPT_STATUSES = ("running", "succeeded", "failed", "blocked", "stopped")
 _MS = (int, float)  # Workboard timestamps are epoch milliseconds
 _DENIALS = ("permission_denied", "needs_approval", "blocked")
-# The label every usage provider gives its seven-day window.
+# The label codex and minimax give their seven-day window; other providers label it differently and are not matched.
 WEEK = "Week"
 QUOTA_LOW_LEFT_PERCENT = 30
 # The verification session key Workboard creates: agent:<agentId>:verify-<card8>-r<round>-v<n>,
-# with -x<n> for the cross-verifier.
-_VERIFY_KEY = re.compile(r"^agent:[^:]+:verify-(?P<card>[^-:]+)-r(?P<round>\d+)-(?P<slot>[vx])(?P<n>\d+)$")
+# with -x<n> for the cross-verifier, plus -f<failedModels> and -p<n> suffixes when a run fell through to
+# another model. Manual verify keys (-m<n>) are not matched.
+_VERIFY_KEY = re.compile(
+    r"^agent:[^:]+:verify-(?P<card>[^-:]+)-r(?P<round>\d+)-(?P<slot>[vx])(?P<n>\d+)(?:-f\d+)?(?:-p\d+)?$")
 
 
 class DigestError(Exception):
@@ -513,7 +515,7 @@ def parse_verifier_runs(raw: Any) -> dict[str, list[VerifierRun]]:
             "costUsd": round(float(cost), 4) if priced and cost is not None else None,
         }))
     return {
-        card: [run for _, run in sorted(runs, key=lambda r: (r[1]["round"], r[1]["slot"] == "cross", r[0]))]
+        card: [run for _, run in sorted(runs, key=lambda r: (r[1]["round"], r[1]["slot"] == "cross", r[0], r[1]["sessionKey"]))]
         for card, runs in by_card.items()
     }
 
@@ -866,7 +868,8 @@ def render_markdown(doc: FactoryDigest) -> str:
                 lines.append(f"- **{f}**: " + "; ".join(_flag_entry(f, c) for c in cards))
     if quota is not None:
         lines += ["", "## Model quota", ""]
-        lines += [f"- {q['displayName']} {q['window']}: {q['usedPercent']:g}% used, {_resets(q)}"
+        checked = f", checked {quota['checkedAt']}" if quota["checkedAt"] else ""
+        lines += [f"- {q['displayName']} {q['window']}: {q['usedPercent']:g}% used, {_resets(q)}{checked}"
                   for q in quota["windows"]]
         lines += [f"- {name}: {_cell(error)}" for name, error in quota["errors"].items()]
         if not quota["windows"] and not quota["errors"]:

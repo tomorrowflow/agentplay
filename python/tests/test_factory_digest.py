@@ -528,7 +528,7 @@ def test_the_quota_section_shows_each_weekly_window_and_provider_errors():
     assert doc["quota"]["checkedAt"] == _iso(NOW)
     md = fd.render_markdown(doc)
     assert "## Model quota" in md
-    assert "- OpenAI Week: 45% used, resets 2026-10-21 (4.3 days)" in md
+    assert "- OpenAI Week: 45% used, resets 2026-10-21 (4.3 days), checked " + _iso(NOW) in md
     assert "- Claude: HTTP 401" in md
     assert "Quota warning" not in md
     assert "## Model quota" not in fd.render_markdown(fd.build_digest([], [], now_ms=_ms(NOW), days=7, prefixes=[]))
@@ -552,6 +552,8 @@ def test_verifier_runs_are_reported_per_round_from_the_gateway_session_usage():
         _usage_row(f"agent:verifier:verify-{a8}-r0-v0", 900_000, fresh=30_000),
         _usage_row(f"agent:verifier-claude:verify-{a8}-r1-x1", 2_100_000, fresh=80_000, cost=1.234, priced=True),
         _usage_row(f"agent:verifier:verify-{a8}-r1-v1", None),
+        _usage_row(f"agent:verifier:verify-{a8}-r1-v0-f2", 300_000, fresh=10_000),
+        _usage_row(f"agent:verifier:verify-{a8}-r1-v2-f1-p1", 100_000, fresh=5_000),
         _usage_row(f"agent:verifier:verify-{b8}-r0-v0", 5),
         _usage_row(f"agent:chef:verify-{a8}-notes", 7),
     ]
@@ -565,17 +567,20 @@ def test_verifier_runs_are_reported_per_round_from_the_gateway_session_usage():
     assert got == [
         (0, "verifier", 900_000, 30_000, None),
         (1, "verifier", 1_200_000, 46_000, None),
+        (1, "verifier", 300_000, 10_000, None),
         (1, "verifier", None, None, None),
+        (1, "verifier", 100_000, 5_000, None),
         (1, "cross", 2_100_000, 80_000, 1.234),
     ]
     assert by[CARD_A]["verifierRuns"][0]["model"] == "openai/gpt-6.1-sol"
     md = fd.render_markdown(doc)
     assert "## Verifier runs" in md
     assert "- Card A round 0: verifier 900k tokens (30k fresh)\n" in md
-    assert ("- Card A round 1: verifier 1.20M tokens (46k fresh); verifier usage not computed yet; "
-            "cross-verifier 2.10M tokens (80k fresh), $1.23") in md
+    assert ("- Card A round 1: verifier 1.20M tokens (46k fresh); "
+            "verifier 300k tokens (10k fresh); verifier usage not computed yet; "
+            "verifier 100k tokens (5k fresh); cross-verifier 2.10M tokens (80k fresh), $1.23") in md
     assert "Card C" not in md.split("## Verifier runs")[1]
-    assert "4 verifier runs, 4.20M tokens (156k fresh); 1 not computed yet." in md
+    assert "6 verifier runs, 4.60M tokens (171k fresh); 1 not computed yet." in md
     no_input = fd.build_digest(cards, [], now_ms=_ms(NOW), days=7, prefixes=[])
     assert all(c["verifierRuns"] is None for c in no_input["cards"])
     assert "## Verifier runs" not in fd.render_markdown(no_input)
